@@ -182,6 +182,7 @@ impl UdpServer {
     ///
     /// # Errors
     /// Returns any I/O error from [`UdpSocket::bind`].
+    #[cfg_attr(feature = "tracing", tracing::instrument(skip(addr), err))]
     pub fn bind<A: ToSocketAddrs>(addr: A) -> io::Result<Self> {
         Ok(Self {
             inner: SharedUdpState::bind(addr)?,
@@ -204,6 +205,7 @@ impl UdpServer {
     ///
     /// # Errors
     /// Returns an I/O error on timeout, poisoned lock, or OS failure.
+    #[cfg_attr(feature = "tracing", tracing::instrument(skip(self, buf), err))]
     pub fn recv_from(&self, buf: &mut [u8]) -> io::Result<(usize, SocketAddr)> {
         self.inner.recv_from(buf)
     }
@@ -212,6 +214,7 @@ impl UdpServer {
     ///
     /// # Errors
     /// Returns any I/O error from [`UdpSocket::send_to`].
+    #[cfg_attr(feature = "tracing", tracing::instrument(skip(self, data, addr), fields(len = data.len()), err))]
     pub fn send_to<A: ToSocketAddrs>(&self, data: &[u8], addr: A) -> io::Result<usize> {
         self.inner.sock.send_to(data, addr)
     }
@@ -363,6 +366,7 @@ impl UdpClient {
     ///
     /// # Errors
     /// Returns any I/O error from [`UdpSocket::bind`].
+    #[cfg_attr(feature = "tracing", tracing::instrument(skip(addr), err))]
     pub fn bind<A: ToSocketAddrs>(addr: A) -> io::Result<Self> {
         Ok(Self {
             inner: SharedUdpState::bind(addr)?,
@@ -397,6 +401,7 @@ impl UdpClient {
     ///
     /// # Errors
     /// Returns any I/O error from [`UdpSocket::send_to`].
+    #[cfg_attr(feature = "tracing", tracing::instrument(skip(self, data, addr), fields(len = data.len()), err))]
     pub fn send_to<A: ToSocketAddrs>(&self, data: &[u8], addr: A) -> io::Result<usize> {
         self.inner.sock.send_to(data, addr)
     }
@@ -409,6 +414,7 @@ impl UdpClient {
     ///
     /// # Errors
     /// Returns an I/O error on timeout, poisoned lock, or OS failure.
+    #[cfg_attr(feature = "tracing", tracing::instrument(skip(self, buf), err))]
     pub fn recv_from(&self, buf: &mut [u8]) -> io::Result<(usize, SocketAddr)> {
         self.inner.recv_from(buf)
     }
@@ -420,6 +426,7 @@ impl UdpClient {
     ///
     /// # Errors
     /// Returns an I/O error on send failure, zero timeout, receive timeout, or poisoned lock.
+    #[cfg_attr(feature = "tracing", tracing::instrument(skip(self, addr, req, reply_buf), fields(req_len = req.len()), err))]
     pub fn request_reply<A: ToSocketAddrs>(
         &self,
         addr: A,

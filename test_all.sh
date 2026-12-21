@@ -6,6 +6,8 @@ cargo check --all-targets --no-default-features
 cargo check --all-targets --features postcard
 cargo check --all-targets --features rkyv
 cargo check --all-targets --features tokio
+cargo check --all-targets --features tracing
+cargo check --all-targets --features "tokio tracing"
 cargo check --all-targets --all-features
 
 echo "==> Running clippy across all feature combinations..."
@@ -13,6 +15,8 @@ cargo clippy --all-targets --no-default-features -- -D warnings
 cargo clippy --all-targets --features postcard -- -D warnings
 cargo clippy --all-targets --features rkyv -- -D warnings
 cargo clippy --all-targets --features tokio -- -D warnings
+cargo clippy --all-targets --features tracing -- -D warnings
+cargo clippy --all-targets --features "tokio tracing" -- -D warnings
 cargo clippy --all-targets --all-features -- -D warnings
 
 echo "==> Checking rustdoc (no warnings / no broken links)..."

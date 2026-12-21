@@ -48,6 +48,7 @@ impl TcpStreamListener {
     ///
     /// # Errors
     /// Returns any I/O error from [`TcpListener::bind`].
+    #[cfg_attr(feature = "tracing", tracing::instrument(skip(addr), err))]
     pub fn bind<A: ToSocketAddrs>(addr: A) -> io::Result<Self> {
         let listener = TcpListener::bind(addr)?;
         Ok(Self {
@@ -87,6 +88,7 @@ impl TcpStreamListener {
     ///
     /// # Errors
     /// Returns any OS error from [`TcpListener::accept`].
+    #[cfg_attr(feature = "tracing", tracing::instrument(skip(self), err))]
     pub fn accept(&self) -> io::Result<(TcpStreamConn, SocketAddr)> {
         let (stream, addr) = self.inner.listener.accept()?;
         let max_frame_size = self.inner.max_frame_size.load(Ordering::Relaxed);
@@ -138,6 +140,7 @@ impl TcpStreamConn {
     ///
     /// # Errors
     /// Returns any I/O error from [`TcpStream::connect`].
+    #[cfg_attr(feature = "tracing", tracing::instrument(skip(addr), err))]
     pub fn connect<A: ToSocketAddrs>(addr: A) -> io::Result<Self> {
         let stream = TcpStream::connect(addr)?;
         Ok(Self::from_std(stream, DEFAULT_MAX_FRAME_SIZE))
@@ -237,6 +240,7 @@ impl TcpStreamConn {
     /// # Errors
     /// Returns [`SockWrapError::StreamCorrupted`], [`SockWrapError::FrameTooLarge`],
     /// [`SockWrapError::LockPoisoned`], or [`SockWrapError::Io`].
+    #[cfg_attr(feature = "tracing", tracing::instrument(skip(self, payload), fields(payload_len = payload.len()), err))]
     pub fn send_frame(&self, payload: &[u8]) -> Result<()> {
         let mut w_corrupted = self
             .inner
@@ -280,6 +284,7 @@ impl TcpStreamConn {
     /// # Errors
     /// Returns [`SockWrapError::StreamCorrupted`], [`SockWrapError::FrameTooLarge`],
     /// [`SockWrapError::LockPoisoned`], or [`SockWrapError::Io`].
+    #[cfg_attr(feature = "tracing", tracing::instrument(skip(self, buf), err))]
     pub fn recv_frame_into(&self, buf: &mut Vec<u8>) -> Result<usize> {
         let mut state = self
             .inner
@@ -323,6 +328,7 @@ impl TcpStreamConn {
     /// # Errors
     /// Returns [`SockWrapError::StreamCorrupted`], [`SockWrapError::FrameTooLarge`],
     /// [`SockWrapError::LockPoisoned`], or [`SockWrapError::Io`].
+    #[cfg_attr(feature = "tracing", tracing::instrument(skip(self, req, reply_buf), fields(req_len = req.len()), err))]
     pub fn request_reply_into(
         &self,
         req: &[u8],

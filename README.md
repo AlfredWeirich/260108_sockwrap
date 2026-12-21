@@ -7,7 +7,7 @@ sockets on Unix-like operating systems (Linux, macOS, BSD).
 **length-prefixed framed stream** sockets (`UnixStream`, `TcpStream`), with opt-in binary
 serialization via `postcard` and `rkyv`.
 
-> **Note (Async / Tokio):** Opt-in cancel-safe **async framed TCP & Unix streams** (`AsyncTcpStreamListener`, `AsyncTcpStreamConn`, `AsyncUnixStreamListener`, `AsyncUnixStreamConn`, plus lock-free `into_split()`) and **async UDP & Unix datagrams** (`AsyncUdpServer`, `AsyncUdpClient`, `AsyncUnixServer`, `AsyncUnixClientBound`, `AsyncUnixClientUnbound`) are available via `--features tokio`. Async codec helpers and optional `tracing` instrumentation are planned for Phase 3.
+> **Async / Tokio Support:** Enable `--features tokio` for cancel-safe asynchronous framed TCP & Unix streams (`AsyncTcpStreamListener`, `AsyncTcpStreamConn`, `AsyncUnixStreamListener`, `AsyncUnixStreamConn`, lock-free `into_split()`, `*_until` graceful shutdown) and asynchronous UDP & Unix datagrams (`AsyncUdpServer`, `AsyncUdpClient`, `AsyncUnixServer`, `AsyncUnixClientBound`, `AsyncUnixClientUnbound`) with full `postcard`/`rkyv` codec support. Enable `--features tracing` for optional `tracing` span instrumentation.
 
 ## Features
 
@@ -93,6 +93,8 @@ More runnable examples are in [`examples/`](examples/):
 - `cargo run --example tcp_framed`
 - `cargo run --example codec_postcard --features postcard`
 - `cargo run --example codec_rkyv --features rkyv`
+- `cargo run --example tokio_tcp_actor --features tokio`
+- `cargo run --example tokio_codecs --features "tokio postcard rkyv"`
 
 ## Testing & Documentation
 

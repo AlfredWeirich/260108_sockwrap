@@ -9,13 +9,27 @@
 //!   with zero extra heap allocations. An internal RAII drop guard marks the writer corrupted
 //!   if a future is cancelled or fails *after* writing partial bytes to the wire.
 
-use std::future::poll_fn;
+use std::future::{Future, poll_fn};
 use std::io::{self, ErrorKind, IoSlice};
 use std::pin::Pin;
 
 use bytes::{Buf, Bytes, BytesMut};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
+#[cfg(feature = "postcard")]
+use serde::{Serialize, de::DeserializeOwned};
+
+#[cfg(feature = "rkyv")]
+use rkyv::{
+    Archive, Archived, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize,
+    api::high::{HighDeserializer, HighSerializer, HighValidator},
+    bytecheck::CheckBytes,
+    rancor::Error as RancorError,
+    ser::allocator::ArenaHandle,
+    util::AlignedVec,
+};
+
+use crate::async_io::select_cancel;
 use crate::error::{Result, SockWrapError};
 
 /// Initial capacity reserved for the internal [`BytesMut`] read buffer.
@@ -90,8 +104,79 @@ impl<R: AsyncRead + Unpin> AsyncFrameReader<R> {
     /// - [`SockWrapError::StreamCorrupted`] if a prior protocol violation corrupted framing.
     /// - [`SockWrapError::FrameTooLarge`] if the declared length exceeds `max_frame_size`.
     /// - [`SockWrapError::Io`] on peer close (`UnexpectedEof`) or OS read errors.
+    #[cfg_attr(feature = "tracing", tracing::instrument(skip(self), err))]
     pub async fn recv_frame(&mut self) -> Result<Bytes> {
         self.recv_frame_with_limit(self.max_frame_size).await
+    }
+
+    /// Receive a single frame or return `Ok(None)` as soon as `cancel` completes.
+    ///
+    /// Because [`recv_frame`](Self::recv_frame) is cancel-safe, cancelling mid-frame never
+    /// loses bytes or desynchronizes the stream.
+    ///
+    /// # Errors
+    /// Returns any error from [`recv_frame`](Self::recv_frame).
+    pub async fn recv_frame_until<F: Future>(&mut self, cancel: F) -> Result<Option<Bytes>> {
+        select_cancel(cancel, self.recv_frame()).await
+    }
+
+    /// Receive a frame and deserialize it as `T` using `postcard`.
+    ///
+    /// # Errors
+    /// Returns [`SockWrapError::Postcard`], [`SockWrapError::StreamCorrupted`],
+    /// [`SockWrapError::FrameTooLarge`], or [`SockWrapError::Io`].
+    #[cfg(feature = "postcard")]
+    pub async fn recv_postcard<T: DeserializeOwned>(&mut self) -> Result<T> {
+        let bytes = self.recv_frame().await?;
+        crate::codec::postcard_codec::from_bytes(&bytes)
+    }
+
+    /// Receive a frame and copy it into a 16-byte aligned [`AlignedVec`], returning byte length.
+    ///
+    /// Reusing `buf` across calls avoids repeated heap allocations and enables zero-copy
+    /// `rkyv` access via [`recv_rkyv_borrowed`](Self::recv_rkyv_borrowed).
+    ///
+    /// # Errors
+    /// Returns [`SockWrapError::StreamCorrupted`], [`SockWrapError::FrameTooLarge`],
+    /// or [`SockWrapError::Io`].
+    #[cfg(feature = "rkyv")]
+    pub async fn recv_frame_aligned(&mut self, buf: &mut AlignedVec) -> Result<usize> {
+        let frame = self.recv_frame().await?;
+        buf.clear();
+        buf.extend_from_slice(&frame);
+        Ok(frame.len())
+    }
+
+    /// Receive a frame into `buf`, validate it with `bytecheck`, and borrow `&Archived<T>`
+    /// directly without deserializing into an owned `T`.
+    ///
+    /// # Errors
+    /// Returns [`SockWrapError::Rkyv`], [`SockWrapError::StreamCorrupted`],
+    /// [`SockWrapError::FrameTooLarge`], or [`SockWrapError::Io`].
+    #[cfg(feature = "rkyv")]
+    pub async fn recv_rkyv_borrowed<'a, T>(&mut self, buf: &'a mut AlignedVec) -> Result<&'a Archived<T>>
+    where
+        T: Archive,
+        Archived<T>: 'a + for<'b> CheckBytes<HighValidator<'b, RancorError>>,
+    {
+        let n = self.recv_frame_aligned(buf).await?;
+        crate::codec::rkyv_codec::access::<T>(&buf[..n])
+    }
+
+    /// Receive a frame, validate it with `bytecheck`, and deserialize `T` using `rkyv`.
+    ///
+    /// # Errors
+    /// Returns [`SockWrapError::Rkyv`], [`SockWrapError::StreamCorrupted`],
+    /// [`SockWrapError::FrameTooLarge`], or [`SockWrapError::Io`].
+    #[cfg(feature = "rkyv")]
+    pub async fn recv_rkyv<T>(&mut self) -> Result<T>
+    where
+        T: Archive,
+        Archived<T>: for<'a> CheckBytes<HighValidator<'a, RancorError>>
+            + RkyvDeserialize<T, HighDeserializer<RancorError>>,
+    {
+        let bytes = self.recv_frame().await?;
+        crate::codec::rkyv_codec::from_bytes(&bytes)
     }
 
     /// Receive a single frame enforcing an explicit per-call `max_frame_size` limit.
@@ -227,9 +312,51 @@ impl<W: AsyncWrite + Unpin> AsyncFrameWriter<W> {
     /// - [`SockWrapError::StreamCorrupted`] if a prior partial write desynchronized the stream.
     /// - [`SockWrapError::FrameTooLarge`] if `payload.len()` exceeds `max_frame_size` or `u32::MAX`.
     /// - [`SockWrapError::Io`] on OS write or flush errors.
+    #[cfg_attr(feature = "tracing", tracing::instrument(skip(self, payload), fields(len = payload.len()), err))]
     pub async fn send_frame(&mut self, payload: &[u8]) -> Result<()> {
         self.send_frame_with_limit(payload, self.max_frame_size)
             .await
+    }
+
+    /// Serialize `msg` with `postcard` and send it as a length-prefixed frame.
+    ///
+    /// # Errors
+    /// Returns [`SockWrapError::Postcard`], [`SockWrapError::StreamCorrupted`],
+    /// [`SockWrapError::FrameTooLarge`], or [`SockWrapError::Io`].
+    #[cfg(feature = "postcard")]
+    pub async fn send_postcard<T: Serialize>(&mut self, msg: &T) -> Result<()> {
+        let bytes = crate::codec::postcard_codec::to_vec(msg)?;
+        self.send_frame(&bytes).await
+    }
+
+    /// Serialize `msg` into caller-provided `buf` with `postcard` (zero heap allocation)
+    /// and send it as a length-prefixed frame.
+    ///
+    /// # Errors
+    /// Returns [`SockWrapError::Postcard`], [`SockWrapError::StreamCorrupted`],
+    /// [`SockWrapError::FrameTooLarge`], or [`SockWrapError::Io`].
+    #[cfg(feature = "postcard")]
+    pub async fn send_postcard_with_buf<T: Serialize>(
+        &mut self,
+        msg: &T,
+        buf: &mut [u8],
+    ) -> Result<()> {
+        let encoded = crate::codec::postcard_codec::to_slice(msg, buf)?;
+        self.send_frame(encoded).await
+    }
+
+    /// Serialize `msg` with `rkyv` and send it as a length-prefixed frame.
+    ///
+    /// # Errors
+    /// Returns [`SockWrapError::Rkyv`], [`SockWrapError::StreamCorrupted`],
+    /// [`SockWrapError::FrameTooLarge`], or [`SockWrapError::Io`].
+    #[cfg(feature = "rkyv")]
+    pub async fn send_rkyv<T>(&mut self, msg: &T) -> Result<()>
+    where
+        T: for<'a> RkyvSerialize<HighSerializer<AlignedVec, ArenaHandle<'a>, RancorError>>,
+    {
+        let bytes = crate::codec::rkyv_codec::to_bytes(msg)?;
+        self.send_frame(&bytes).await
     }
 
     /// Send a single frame enforcing an explicit per-call `max_frame_size` limit.

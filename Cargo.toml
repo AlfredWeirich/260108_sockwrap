@@ -14,6 +14,7 @@ default = []
 postcard = ["dep:postcard", "dep:serde"]
 rkyv = ["dep:rkyv"]
 tokio = ["dep:tokio", "dep:bytes"]
+tracing = ["dep:tracing"]
 
 [dependencies]
 thiserror = "2"
@@ -22,6 +23,7 @@ postcard = { version = "1", default-features = false, features = ["use-std"], op
 rkyv = { version = "0.8", optional = true }
 tokio = { version = "1", features = ["net", "io-util", "sync", "time", "fs"], optional = true }
 bytes = { version = "1", optional = true }
+tracing = { version = "0.1", optional = true }
 
 [dev-dependencies]
 serde = { version = "1", features = ["derive"] }
@@ -34,6 +36,14 @@ required-features = ["postcard"]
 [[example]]
 name = "codec_rkyv"
 required-features = ["rkyv"]
+
+[[example]]
+name = "tokio_tcp_actor"
+required-features = ["tokio"]
+
+[[example]]
+name = "tokio_codecs"
+required-features = ["tokio", "postcard", "rkyv"]
 
 [package.metadata.docs.rs]
 all-features = true

@@ -1,6 +1,7 @@
 //! Asynchronous UDP datagram wrappers (IPv4 & IPv6) with serialized receives and
 //! peer-verified, timeout-safe `request_reply`.
 
+use std::future::Future;
 use std::io::{self, ErrorKind};
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -9,6 +10,23 @@ use std::time::Duration;
 use tokio::net::{ToSocketAddrs, UdpSocket, lookup_host};
 use tokio::sync::Mutex;
 use tokio::time::{Instant, timeout as tokio_timeout};
+
+#[cfg(feature = "postcard")]
+use serde::{Serialize, de::DeserializeOwned};
+
+#[cfg(feature = "rkyv")]
+use rkyv::{
+    Archive, Archived, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize,
+    api::high::{HighDeserializer, HighSerializer, HighValidator},
+    bytecheck::CheckBytes,
+    rancor::Error as RancorError,
+    ser::allocator::ArenaHandle,
+    util::AlignedVec,
+};
+
+use crate::async_io::select_cancel;
+#[cfg(any(feature = "postcard", feature = "rkyv"))]
+use crate::error::Result;
 
 #[derive(Debug)]
 struct SharedAsyncUdpState {
@@ -124,6 +142,7 @@ impl AsyncUdpServer {
     ///
     /// # Errors
     /// Returns any OS error from [`UdpSocket::bind`].
+    #[cfg_attr(feature = "tracing", tracing::instrument(skip(addr), err))]
     pub async fn bind<A: ToSocketAddrs>(addr: A) -> io::Result<Self> {
         Ok(Self {
             inner: SharedAsyncUdpState::bind(addr).await?,
@@ -149,14 +168,28 @@ impl AsyncUdpServer {
     ///
     /// # Errors
     /// Returns any OS error from [`UdpSocket::recv_from`].
+    #[cfg_attr(feature = "tracing", tracing::instrument(skip(self, buf), err))]
     pub async fn recv_from(&self, buf: &mut [u8]) -> io::Result<(usize, SocketAddr)> {
         self.inner.recv_from(buf).await
+    }
+
+    /// Receive a single datagram into `buf`, or return `Ok(None)` as soon as `cancel` completes.
+    ///
+    /// # Errors
+    /// Returns any OS error from [`UdpSocket::recv_from`].
+    pub async fn recv_from_until<F: Future>(
+        &self,
+        buf: &mut [u8],
+        cancel: F,
+    ) -> io::Result<Option<(usize, SocketAddr)>> {
+        select_cancel(cancel, self.recv_from(buf)).await
     }
 
     /// Send a datagram containing `data` to `addr`.
     ///
     /// # Errors
     /// Returns any OS error from [`UdpSocket::send_to`].
+    #[cfg_attr(feature = "tracing", tracing::instrument(skip(self, data, addr), fields(len = data.len()), err))]
     pub async fn send_to<A: ToSocketAddrs>(&self, data: &[u8], addr: A) -> io::Result<usize> {
         self.inner.sock.send_to(data, addr).await
     }
@@ -167,6 +200,102 @@ impl AsyncUdpServer {
     /// Returns any OS error from [`UdpSocket::send_to`].
     pub async fn reply(&self, data: &[u8], peer: SocketAddr) -> io::Result<usize> {
         self.inner.sock.send_to(data, peer).await
+    }
+
+    /// Serialize `msg` with `postcard` and send it to `addr`.
+    ///
+    /// # Errors
+    /// Returns [`crate::SockWrapError::Postcard`] or [`crate::SockWrapError::Io`].
+    #[cfg(feature = "postcard")]
+    pub async fn send_postcard<T: Serialize, A: ToSocketAddrs>(
+        &self,
+        msg: &T,
+        addr: A,
+    ) -> Result<usize> {
+        let bytes = crate::codec::postcard_codec::to_vec(msg)?;
+        Ok(self.send_to(&bytes, addr).await?)
+    }
+
+    /// Serialize `msg` into caller-provided `buf` with `postcard` (zero heap allocation)
+    /// and send it to `addr`.
+    ///
+    /// # Errors
+    /// Returns [`crate::SockWrapError::Postcard`] or [`crate::SockWrapError::Io`].
+    #[cfg(feature = "postcard")]
+    pub async fn send_postcard_with_buf<T: Serialize, A: ToSocketAddrs>(
+        &self,
+        msg: &T,
+        buf: &mut [u8],
+        addr: A,
+    ) -> Result<usize> {
+        let encoded = crate::codec::postcard_codec::to_slice(msg, buf)?;
+        Ok(self.send_to(encoded, addr).await?)
+    }
+
+    /// Receive a datagram into `buf` and deserialize it as `T` using `postcard`.
+    ///
+    /// # Errors
+    /// Returns [`crate::SockWrapError::Io`] or [`crate::SockWrapError::Postcard`].
+    #[cfg(feature = "postcard")]
+    pub async fn recv_postcard<T: DeserializeOwned>(
+        &self,
+        buf: &mut [u8],
+    ) -> Result<(T, SocketAddr)> {
+        let (n, peer) = self.recv_from(buf).await?;
+        let msg = crate::codec::postcard_codec::from_bytes(&buf[..n])?;
+        Ok((msg, peer))
+    }
+
+    /// Serialize `msg` with `postcard` and reply to `peer`.
+    ///
+    /// # Errors
+    /// Returns [`crate::SockWrapError::Postcard`] or [`crate::SockWrapError::Io`].
+    #[cfg(feature = "postcard")]
+    pub async fn reply_postcard<T: Serialize>(&self, msg: &T, peer: SocketAddr) -> Result<usize> {
+        let bytes = crate::codec::postcard_codec::to_vec(msg)?;
+        Ok(self.reply(&bytes, peer).await?)
+    }
+
+    /// Serialize `msg` with `rkyv` and send it to `addr`.
+    ///
+    /// # Errors
+    /// Returns [`crate::SockWrapError::Rkyv`] or [`crate::SockWrapError::Io`].
+    #[cfg(feature = "rkyv")]
+    pub async fn send_rkyv<T, A: ToSocketAddrs>(&self, msg: &T, addr: A) -> Result<usize>
+    where
+        T: for<'a> RkyvSerialize<HighSerializer<AlignedVec, ArenaHandle<'a>, RancorError>>,
+    {
+        let bytes = crate::codec::rkyv_codec::to_bytes(msg)?;
+        Ok(self.send_to(&bytes, addr).await?)
+    }
+
+    /// Receive a datagram into `buf`, validate it, and deserialize `T` using `rkyv`.
+    ///
+    /// # Errors
+    /// Returns [`crate::SockWrapError::Io`] or [`crate::SockWrapError::Rkyv`].
+    #[cfg(feature = "rkyv")]
+    pub async fn recv_rkyv<T>(&self, buf: &mut [u8]) -> Result<(T, SocketAddr)>
+    where
+        T: Archive,
+        Archived<T>: for<'a> CheckBytes<HighValidator<'a, RancorError>>
+            + RkyvDeserialize<T, HighDeserializer<RancorError>>,
+    {
+        let (n, peer) = self.recv_from(buf).await?;
+        let msg = crate::codec::rkyv_codec::from_bytes(&buf[..n])?;
+        Ok((msg, peer))
+    }
+
+    /// Serialize `msg` with `rkyv` and reply to `peer`.
+    ///
+    /// # Errors
+    /// Returns [`crate::SockWrapError::Rkyv`] or [`crate::SockWrapError::Io`].
+    #[cfg(feature = "rkyv")]
+    pub async fn reply_rkyv<T>(&self, msg: &T, peer: SocketAddr) -> Result<usize>
+    where
+        T: for<'a> RkyvSerialize<HighSerializer<AlignedVec, ArenaHandle<'a>, RancorError>>,
+    {
+        let bytes = crate::codec::rkyv_codec::to_bytes(msg)?;
+        Ok(self.reply(&bytes, peer).await?)
     }
 }
 
@@ -183,6 +312,7 @@ impl AsyncUdpClient {
     ///
     /// # Errors
     /// Returns any OS error from [`UdpSocket::bind`].
+    #[cfg_attr(feature = "tracing", tracing::instrument(skip(addr), err))]
     pub async fn bind<A: ToSocketAddrs>(addr: A) -> io::Result<Self> {
         Ok(Self {
             inner: SharedAsyncUdpState::bind(addr).await?,
@@ -217,6 +347,7 @@ impl AsyncUdpClient {
     ///
     /// # Errors
     /// Returns any OS error from [`UdpSocket::send_to`].
+    #[cfg_attr(feature = "tracing", tracing::instrument(skip(self, data, addr), fields(len = data.len()), err))]
     pub async fn send_to<A: ToSocketAddrs>(&self, data: &[u8], addr: A) -> io::Result<usize> {
         self.inner.sock.send_to(data, addr).await
     }
@@ -232,8 +363,21 @@ impl AsyncUdpClient {
     ///
     /// # Errors
     /// Returns any OS error from [`UdpSocket::recv_from`].
+    #[cfg_attr(feature = "tracing", tracing::instrument(skip(self, buf), err))]
     pub async fn recv_from(&self, buf: &mut [u8]) -> io::Result<(usize, SocketAddr)> {
         self.inner.recv_from(buf).await
+    }
+
+    /// Receive a single datagram into `buf`, or return `Ok(None)` as soon as `cancel` completes.
+    ///
+    /// # Errors
+    /// Returns any OS error from [`UdpSocket::recv_from`].
+    pub async fn recv_from_until<F: Future>(
+        &self,
+        buf: &mut [u8],
+        cancel: F,
+    ) -> io::Result<Option<(usize, SocketAddr)>> {
+        select_cancel(cancel, self.recv_from(buf)).await
     }
 
     /// Drain and discard any datagrams currently buffered in the kernel receive queue.
@@ -255,6 +399,7 @@ impl AsyncUdpClient {
     /// - `InvalidInput` if `timeout` is zero or `addr` cannot be resolved.
     /// - `TimedOut` if the deadline elapses before a reply from `addr` arrives.
     /// - Any OS error from sending or receiving.
+    #[cfg_attr(feature = "tracing", tracing::instrument(skip(self, addr, req, reply_buf), fields(len = req.len()), err))]
     pub async fn request_reply<A: ToSocketAddrs>(
         &self,
         addr: A,
@@ -263,5 +408,130 @@ impl AsyncUdpClient {
         timeout: Duration,
     ) -> io::Result<(usize, SocketAddr)> {
         self.inner.request_reply(addr, req, reply_buf, timeout).await
+    }
+
+    /// Serialize `msg` with `postcard` and send it to `addr`.
+    ///
+    /// # Errors
+    /// Returns [`crate::SockWrapError::Postcard`] or [`crate::SockWrapError::Io`].
+    #[cfg(feature = "postcard")]
+    pub async fn send_postcard<T: Serialize, A: ToSocketAddrs>(
+        &self,
+        msg: &T,
+        addr: A,
+    ) -> Result<usize> {
+        let bytes = crate::codec::postcard_codec::to_vec(msg)?;
+        Ok(self.send_to(&bytes, addr).await?)
+    }
+
+    /// Serialize `msg` into caller-provided `buf` with `postcard` (zero heap allocation)
+    /// and send it to `addr`.
+    ///
+    /// # Errors
+    /// Returns [`crate::SockWrapError::Postcard`] or [`crate::SockWrapError::Io`].
+    #[cfg(feature = "postcard")]
+    pub async fn send_postcard_with_buf<T: Serialize, A: ToSocketAddrs>(
+        &self,
+        msg: &T,
+        buf: &mut [u8],
+        addr: A,
+    ) -> Result<usize> {
+        let encoded = crate::codec::postcard_codec::to_slice(msg, buf)?;
+        Ok(self.send_to(encoded, addr).await?)
+    }
+
+    /// Receive a datagram into `buf` and deserialize it as `T` using `postcard`.
+    ///
+    /// # Errors
+    /// Returns [`crate::SockWrapError::Io`] or [`crate::SockWrapError::Postcard`].
+    #[cfg(feature = "postcard")]
+    pub async fn recv_postcard<T: DeserializeOwned>(
+        &self,
+        buf: &mut [u8],
+    ) -> Result<(T, SocketAddr)> {
+        let (n, peer) = self.recv_from(buf).await?;
+        let msg = crate::codec::postcard_codec::from_bytes(&buf[..n])?;
+        Ok((msg, peer))
+    }
+
+    /// Send a `postcard`-encoded request to `addr` and decode the reply within `timeout`.
+    ///
+    /// # Errors
+    /// Returns [`crate::SockWrapError::Postcard`] or [`crate::SockWrapError::Io`].
+    #[cfg(feature = "postcard")]
+    pub async fn request_reply_postcard<Req, Resp, A>(
+        &self,
+        addr: A,
+        req: &Req,
+        reply_buf: &mut [u8],
+        timeout: Duration,
+    ) -> Result<(Resp, SocketAddr)>
+    where
+        Req: Serialize,
+        Resp: DeserializeOwned,
+        A: ToSocketAddrs,
+    {
+        let req_bytes = crate::codec::postcard_codec::to_vec(req)?;
+        let (n, peer) = self
+            .request_reply(addr, &req_bytes, reply_buf, timeout)
+            .await?;
+        let resp = crate::codec::postcard_codec::from_bytes(&reply_buf[..n])?;
+        Ok((resp, peer))
+    }
+
+    /// Serialize `msg` with `rkyv` and send it to `addr`.
+    ///
+    /// # Errors
+    /// Returns [`crate::SockWrapError::Rkyv`] or [`crate::SockWrapError::Io`].
+    #[cfg(feature = "rkyv")]
+    pub async fn send_rkyv<T, A: ToSocketAddrs>(&self, msg: &T, addr: A) -> Result<usize>
+    where
+        T: for<'a> RkyvSerialize<HighSerializer<AlignedVec, ArenaHandle<'a>, RancorError>>,
+    {
+        let bytes = crate::codec::rkyv_codec::to_bytes(msg)?;
+        Ok(self.send_to(&bytes, addr).await?)
+    }
+
+    /// Receive a datagram into `buf`, validate it, and deserialize `T` using `rkyv`.
+    ///
+    /// # Errors
+    /// Returns [`crate::SockWrapError::Io`] or [`crate::SockWrapError::Rkyv`].
+    #[cfg(feature = "rkyv")]
+    pub async fn recv_rkyv<T>(&self, buf: &mut [u8]) -> Result<(T, SocketAddr)>
+    where
+        T: Archive,
+        Archived<T>: for<'a> CheckBytes<HighValidator<'a, RancorError>>
+            + RkyvDeserialize<T, HighDeserializer<RancorError>>,
+    {
+        let (n, peer) = self.recv_from(buf).await?;
+        let msg = crate::codec::rkyv_codec::from_bytes(&buf[..n])?;
+        Ok((msg, peer))
+    }
+
+    /// Send an `rkyv`-encoded request to `addr` and decode the reply within `timeout`.
+    ///
+    /// # Errors
+    /// Returns [`crate::SockWrapError::Rkyv`] or [`crate::SockWrapError::Io`].
+    #[cfg(feature = "rkyv")]
+    pub async fn request_reply_rkyv<Req, Resp, A>(
+        &self,
+        addr: A,
+        req: &Req,
+        reply_buf: &mut [u8],
+        timeout: Duration,
+    ) -> Result<(Resp, SocketAddr)>
+    where
+        Req: for<'a> RkyvSerialize<HighSerializer<AlignedVec, ArenaHandle<'a>, RancorError>>,
+        Resp: Archive,
+        Archived<Resp>: for<'a> CheckBytes<HighValidator<'a, RancorError>>
+            + RkyvDeserialize<Resp, HighDeserializer<RancorError>>,
+        A: ToSocketAddrs,
+    {
+        let req_bytes = crate::codec::rkyv_codec::to_bytes(req)?;
+        let (n, peer) = self
+            .request_reply(addr, &req_bytes, reply_buf, timeout)
+            .await?;
+        let resp = crate::codec::rkyv_codec::from_bytes(&reply_buf[..n])?;
+        Ok((resp, peer))
     }
 }

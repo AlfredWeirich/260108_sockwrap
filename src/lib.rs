@@ -26,7 +26,9 @@
 //!   across all socket types, plus validated zero-copy access helpers in [`codec`].
 //! - `tokio` — enables cancel-safe asynchronous framed TCP & Unix streams and async UDP &
 //!   Unix datagrams (`async_io`) backed by `tokio` and `bytes::Bytes` / `BytesMut`, including
-//!   lock-free `into_split()`.
+//!   lock-free `into_split()` and generic `*_until` graceful-shutdown helpers.
+//! - `tracing` — enables optional `#[tracing::instrument]` spans on core sync and async
+//!   operations.
 //!
 //! ## Design Guarantees
 //! - **RAII cleanup:** bound Unix socket files are unlinked automatically when the last
@@ -1617,5 +1619,163 @@ mod tests {
 
         uds_cli.close().await.unwrap();
         uds_srv.close().await.unwrap();
+    }
+
+    #[cfg(feature = "tokio")]
+    #[tokio::test]
+    async fn test_async_until_graceful_cancellation_with_watch() {
+        let (tx, mut rx) = tokio::sync::watch::channel(false);
+
+        // 1) Listener accept_until exits cleanly with Ok(None) on watch signal.
+        let listener = AsyncTcpStreamListener::bind("127.0.0.1:0").await.unwrap();
+        let mut rx_listener = rx.clone();
+        let accept_task = tokio::spawn(async move {
+            listener
+                .accept_until(rx_listener.wait_for(|&stopped| stopped))
+                .await
+        });
+
+        // 2) UDP recv_from_until exits cleanly with Ok(None) on watch signal.
+        let udp_srv = AsyncUdpServer::bind("127.0.0.1:0").await.unwrap();
+        let udp_task = tokio::spawn(async move {
+            let mut buf = [0u8; 32];
+            udp_srv
+                .recv_from_until(&mut buf, rx.wait_for(|&stopped| stopped))
+                .await
+        });
+
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        tx.send(true).unwrap();
+
+        assert!(accept_task.await.unwrap().unwrap().is_none());
+        assert!(udp_task.await.unwrap().unwrap().is_none());
+    }
+
+    #[cfg(all(feature = "tokio", feature = "postcard"))]
+    #[tokio::test]
+    async fn test_async_postcard_across_stream_and_datagram() {
+        #[derive(Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+        struct Msg {
+            id: u32,
+            text: String,
+        }
+
+        // Async TCP stream (including split send_postcard_with_buf)
+        let listener = AsyncTcpStreamListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let t = tokio::spawn(async move {
+            let (conn, _) = listener.accept().await.unwrap();
+            let (mut r, mut w) = conn.into_split().unwrap();
+            let req: Msg = r.recv_postcard().await.unwrap();
+            let mut scratch = [0u8; 128];
+            w.send_postcard_with_buf(&req, &mut scratch).await.unwrap();
+        });
+
+        let cli = AsyncTcpStreamConn::connect(addr).await.unwrap();
+        let input = Msg {
+            id: 7,
+            text: "async-postcard".into(),
+        };
+        let resp: Msg = cli
+            .request_reply_postcard(&input, Duration::from_secs(1))
+            .await
+            .unwrap();
+        assert_eq!(resp, input);
+        t.await.unwrap();
+
+        // Async UDP datagram
+        let udp_srv = AsyncUdpServer::bind("127.0.0.1:0").await.unwrap();
+        let udp_addr = udp_srv.local_addr().unwrap();
+        let s = udp_srv.clone();
+        let tu = tokio::spawn(async move {
+            let mut buf = [0u8; 128];
+            let (req, peer): (Msg, _) = s.recv_postcard(&mut buf).await.unwrap();
+            s.reply_postcard(&req, peer).await.unwrap();
+        });
+
+        let udp_cli = AsyncUdpClient::bind_ephemeral().await.unwrap();
+        let mut rbuf = [0u8; 128];
+        let (resp, _): (Msg, _) = udp_cli
+            .request_reply_postcard(udp_addr, &input, &mut rbuf, Duration::from_secs(1))
+            .await
+            .unwrap();
+        assert_eq!(resp, input);
+        tu.await.unwrap();
+    }
+
+    #[cfg(all(feature = "tokio", feature = "rkyv"))]
+    #[tokio::test]
+    async fn test_async_rkyv_zero_copy_stream_and_unix_datagram() {
+        #[derive(Debug, PartialEq, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
+        struct Sample {
+            seq: u64,
+            tag: String,
+        }
+
+        // Async Unix stream + zero-copy recv_rkyv_borrowed
+        let uds_stream_path = unique_tmp_socket_path("async_rkyv_s");
+        let listener = AsyncUnixStreamListener::bind(&uds_stream_path).await.unwrap();
+        let l = listener.clone();
+        let ts = tokio::spawn(async move {
+            let (conn, _) = l.accept().await.unwrap();
+            let mut aligned = codec::rkyv_codec::RkyvAlignedVec::new();
+            let archived = conn.recv_rkyv_borrowed::<Sample>(&mut aligned).await.unwrap();
+            assert_eq!(archived.seq.to_native(), 42);
+            assert_eq!(archived.tag.as_str(), "borrowed-async");
+            conn.send_rkyv(&Sample {
+                seq: 43,
+                tag: "reply".into(),
+            })
+            .await
+            .unwrap();
+        });
+
+        let cli = AsyncUnixStreamConn::connect(&uds_stream_path).await.unwrap();
+        let resp: Sample = cli
+            .request_reply_rkyv(
+                &Sample {
+                    seq: 42,
+                    tag: "borrowed-async".into(),
+                },
+                Duration::from_secs(1),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            resp,
+            Sample {
+                seq: 43,
+                tag: "reply".into()
+            }
+        );
+        ts.await.unwrap();
+        listener.close().await.unwrap();
+
+        // Async Unix datagram + rkyv
+        let uds_dg_path = unique_tmp_socket_path("async_rkyv_dg");
+        let srv = AsyncUnixServer::bind(&uds_dg_path).await.unwrap();
+        let dg_cli = AsyncUnixClientBound::bind_tmp("async_rkyv_c")
+            .await
+            .unwrap();
+        let s = srv.clone();
+        let td = tokio::spawn(async move {
+            let mut buf = [0u8; 256];
+            let (req, peer): (Sample, _) = s.recv_rkyv(&mut buf).await.unwrap();
+            s.reply_rkyv(&req, &peer).await.unwrap();
+        });
+
+        let mut rbuf = [0u8; 256];
+        let want = Sample {
+            seq: 99,
+            tag: "uds-dg-rkyv".into(),
+        };
+        let (got, _): (Sample, _) = dg_cli
+            .request_reply_rkyv(&uds_dg_path, &want, &mut rbuf, Duration::from_secs(1))
+            .await
+            .unwrap();
+        assert_eq!(got, want);
+        td.await.unwrap();
+        dg_cli.close().await.unwrap();
+        srv.close().await.unwrap();
     }
 }

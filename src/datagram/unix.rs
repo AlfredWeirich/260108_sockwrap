@@ -349,6 +349,7 @@ impl UnixServer {
     /// - [`ErrorKind::AlreadyExists`] if a non-socket file exists at `path`.
     /// - [`ErrorKind::AddrInUse`] if an active server is already bound to `path`.
     /// - Any OS error returned by [`UnixDatagram::bind`] or filesystem metadata checks.
+    #[cfg_attr(feature = "tracing", tracing::instrument(skip(path), err))]
     pub fn bind<P: AsRef<Path>>(path: P) -> io::Result<Self> {
         Ok(Self {
             inner: SharedState::bind(path.as_ref().to_path_buf())?,
@@ -385,6 +386,7 @@ impl UnixServer {
     ///
     /// # Errors
     /// Returns an I/O error on timeout (`WouldBlock`/`TimedOut`), poisoned lock, or OS failure.
+    #[cfg_attr(feature = "tracing", tracing::instrument(skip(self, buf), err))]
     pub fn recv_from(&self, buf: &mut [u8]) -> io::Result<(usize, SocketAddr)> {
         self.inner.recv_from(buf)
     }
@@ -395,6 +397,7 @@ impl UnixServer {
     ///
     /// # Errors
     /// Returns any I/O error from [`UnixDatagram::send_to`].
+    #[cfg_attr(feature = "tracing", tracing::instrument(skip(self, data, path), fields(len = data.len()), err))]
     pub fn send_to<P: AsRef<Path>>(&self, data: &[u8], path: P) -> io::Result<usize> {
         self.inner.sock.send_to(data, path.as_ref())
     }
@@ -590,6 +593,7 @@ impl UnixClientBound {
     /// - [`ErrorKind::AlreadyExists`] if a non-socket file exists at `path`.
     /// - [`ErrorKind::AddrInUse`] if an active socket is already bound to `path`.
     /// - Any OS error from [`UnixDatagram::bind`].
+    #[cfg_attr(feature = "tracing", tracing::instrument(skip(path), err))]
     pub fn bind<P: AsRef<Path>>(path: P) -> io::Result<Self> {
         Ok(Self {
             inner: SharedState::bind(path.as_ref().to_path_buf())?,
@@ -627,6 +631,7 @@ impl UnixClientBound {
     ///
     /// # Errors
     /// Returns any I/O error from [`UnixDatagram::send_to`].
+    #[cfg_attr(feature = "tracing", tracing::instrument(skip(self, data, path), fields(len = data.len()), err))]
     pub fn send_to<P: AsRef<Path>>(&self, data: &[u8], path: P) -> io::Result<usize> {
         self.inner.sock.send_to(data, path.as_ref())
     }
@@ -639,6 +644,7 @@ impl UnixClientBound {
     ///
     /// # Errors
     /// Returns an I/O error on timeout, poisoned lock, or OS failure.
+    #[cfg_attr(feature = "tracing", tracing::instrument(skip(self, buf), err))]
     pub fn recv_from(&self, buf: &mut [u8]) -> io::Result<(usize, SocketAddr)> {
         self.inner.recv_from(buf)
     }
@@ -659,6 +665,7 @@ impl UnixClientBound {
     /// # Errors
     /// Returns an I/O error if sending fails, `timeout` is zero, the receive times out,
     /// or the internal lock is poisoned.
+    #[cfg_attr(feature = "tracing", tracing::instrument(skip(self, server_path, req, reply_buf), fields(req_len = req.len()), err))]
     pub fn request_reply<P: AsRef<Path>>(
         &self,
         server_path: P,
@@ -865,6 +872,7 @@ impl UnixClientUnbound {
     ///
     /// # Errors
     /// Returns any I/O error from [`UnixDatagram::send_to`].
+    #[cfg_attr(feature = "tracing", tracing::instrument(skip(self, data, path), fields(len = data.len()), err))]
     pub fn send_to<P: AsRef<Path>>(&self, data: &[u8], path: P) -> io::Result<usize> {
         self.sock.send_to(data, path.as_ref())
     }

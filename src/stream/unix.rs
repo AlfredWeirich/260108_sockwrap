@@ -74,6 +74,7 @@ impl UnixStreamListener {
     /// - `AlreadyExists` if a non-socket file exists at `path`.
     /// - `AddrInUse` if an active listener is already bound to `path`.
     /// - Any OS error from [`UnixListener::bind`].
+    #[cfg_attr(feature = "tracing", tracing::instrument(skip(path), err))]
     pub fn bind<P: AsRef<Path>>(path: P) -> io::Result<Self> {
         let path = path.as_ref().to_path_buf();
         prepare_unix_socket_path(&path, UnixSocketKind::Stream)?;
@@ -130,6 +131,7 @@ impl UnixStreamListener {
     ///
     /// # Errors
     /// Returns any OS error from [`UnixListener::accept`].
+    #[cfg_attr(feature = "tracing", tracing::instrument(skip(self), err))]
     pub fn accept(&self) -> io::Result<(UnixStreamConn, SocketAddr)> {
         let (stream, addr) = self.inner.listener.accept()?;
         let max_frame_size = self.inner.max_frame_size.load(Ordering::Relaxed);
@@ -181,6 +183,7 @@ impl UnixStreamConn {
     ///
     /// # Errors
     /// Returns any OS error from [`UnixStream::connect`].
+    #[cfg_attr(feature = "tracing", tracing::instrument(skip(path), err))]
     pub fn connect<P: AsRef<Path>>(path: P) -> io::Result<Self> {
         let stream = UnixStream::connect(path)?;
         Ok(Self::from_std(stream, DEFAULT_MAX_FRAME_SIZE))
@@ -247,6 +250,7 @@ impl UnixStreamConn {
     /// # Errors
     /// Returns [`SockWrapError::StreamCorrupted`], [`SockWrapError::FrameTooLarge`],
     /// [`SockWrapError::LockPoisoned`], or [`SockWrapError::Io`].
+    #[cfg_attr(feature = "tracing", tracing::instrument(skip(self, payload), fields(payload_len = payload.len()), err))]
     pub fn send_frame(&self, payload: &[u8]) -> Result<()> {
         let mut w_corrupted = self
             .inner
@@ -290,6 +294,7 @@ impl UnixStreamConn {
     /// # Errors
     /// Returns [`SockWrapError::StreamCorrupted`], [`SockWrapError::FrameTooLarge`],
     /// [`SockWrapError::LockPoisoned`], or [`SockWrapError::Io`].
+    #[cfg_attr(feature = "tracing", tracing::instrument(skip(self, buf), err))]
     pub fn recv_frame_into(&self, buf: &mut Vec<u8>) -> Result<usize> {
         let mut state = self
             .inner
@@ -333,6 +338,7 @@ impl UnixStreamConn {
     /// # Errors
     /// Returns [`SockWrapError::StreamCorrupted`], [`SockWrapError::FrameTooLarge`],
     /// [`SockWrapError::LockPoisoned`], or [`SockWrapError::Io`].
+    #[cfg_attr(feature = "tracing", tracing::instrument(skip(self, req, reply_buf), fields(req_len = req.len()), err))]
     pub fn request_reply_into(
         &self,
         req: &[u8],

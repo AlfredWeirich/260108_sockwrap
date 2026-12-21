@@ -1,5 +1,6 @@
 //! Cancel-safe, length-prefixed asynchronous TCP stream listener and connection wrappers.
 
+use std::future::Future;
 use std::io::{self, ErrorKind};
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -12,6 +13,20 @@ use tokio::net::{TcpListener, TcpStream, ToSocketAddrs};
 use tokio::sync::Mutex;
 use tokio::time::{Instant, timeout as tokio_timeout};
 
+#[cfg(feature = "postcard")]
+use serde::{Serialize, de::DeserializeOwned};
+
+#[cfg(feature = "rkyv")]
+use rkyv::{
+    Archive, Archived, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize,
+    api::high::{HighDeserializer, HighSerializer, HighValidator},
+    bytecheck::CheckBytes,
+    rancor::Error as RancorError,
+    ser::allocator::ArenaHandle,
+    util::AlignedVec,
+};
+
+use crate::async_io::select_cancel;
 use crate::async_io::stream::framing::{AsyncFrameReader, AsyncFrameWriter};
 use crate::error::{Result, SockWrapError};
 use crate::stream::framing::DEFAULT_MAX_FRAME_SIZE;
@@ -41,6 +56,7 @@ impl AsyncTcpStreamListener {
     ///
     /// # Errors
     /// Returns any OS error from [`TcpListener::bind`].
+    #[cfg_attr(feature = "tracing", tracing::instrument(skip(addr), err))]
     pub async fn bind<A: ToSocketAddrs>(addr: A) -> io::Result<Self> {
         let listener = TcpListener::bind(addr).await?;
         Ok(Self {
@@ -75,10 +91,22 @@ impl AsyncTcpStreamListener {
     ///
     /// # Errors
     /// Returns any OS error from [`TcpListener::accept`].
+    #[cfg_attr(feature = "tracing", tracing::instrument(skip(self), err))]
     pub async fn accept(&self) -> io::Result<(AsyncTcpStreamConn, SocketAddr)> {
         let (stream, addr) = self.inner.listener.accept().await?;
         let max_frame_size = self.inner.max_frame_size.load(Ordering::Relaxed);
         Ok((AsyncTcpStreamConn::from_tokio(stream, max_frame_size), addr))
+    }
+
+    /// Accept a new incoming TCP connection, or return `Ok(None)` as soon as `cancel` completes.
+    ///
+    /// # Errors
+    /// Returns any OS error from [`TcpListener::accept`].
+    pub async fn accept_until<F: Future>(
+        &self,
+        cancel: F,
+    ) -> io::Result<Option<(AsyncTcpStreamConn, SocketAddr)>> {
+        select_cancel(cancel, self.accept()).await
     }
 }
 
@@ -108,6 +136,7 @@ impl AsyncTcpStreamConn {
     ///
     /// # Errors
     /// Returns any OS error from [`TcpStream::connect`].
+    #[cfg_attr(feature = "tracing", tracing::instrument(skip(addr), err))]
     pub async fn connect<A: ToSocketAddrs>(addr: A) -> io::Result<Self> {
         let stream = TcpStream::connect(addr).await?;
         Ok(Self::from_tokio(stream, DEFAULT_MAX_FRAME_SIZE))
@@ -204,6 +233,7 @@ impl AsyncTcpStreamConn {
     /// # Errors
     /// Returns [`SockWrapError::StreamCorrupted`], [`SockWrapError::FrameTooLarge`],
     /// or [`SockWrapError::Io`].
+    #[cfg_attr(feature = "tracing", tracing::instrument(skip(self, payload), fields(len = payload.len()), err))]
     pub async fn send_frame(&self, payload: &[u8]) -> Result<()> {
         let mut writer = self.inner.writer.lock().await;
         writer
@@ -219,9 +249,18 @@ impl AsyncTcpStreamConn {
     /// # Errors
     /// Returns [`SockWrapError::StreamCorrupted`], [`SockWrapError::FrameTooLarge`],
     /// or [`SockWrapError::Io`].
+    #[cfg_attr(feature = "tracing", tracing::instrument(skip(self), err))]
     pub async fn recv_frame(&self) -> Result<Bytes> {
         let mut reader = self.inner.reader.lock().await;
         reader.recv_frame_with_limit(self.max_frame_size()).await
+    }
+
+    /// Receive a single frame or return `Ok(None)` as soon as `cancel` completes.
+    ///
+    /// # Errors
+    /// Returns any error from [`recv_frame`](Self::recv_frame).
+    pub async fn recv_frame_until<F: Future>(&self, cancel: F) -> Result<Option<Bytes>> {
+        select_cancel(cancel, self.recv_frame()).await
     }
 
     /// Send `req` as a frame and wait for a single reply frame within `timeout`.
@@ -232,6 +271,7 @@ impl AsyncTcpStreamConn {
     /// # Errors
     /// - [`SockWrapError::Io`] (`InvalidInput` if `timeout` is zero, `TimedOut` if the deadline elapses).
     /// - [`SockWrapError::StreamCorrupted`] or [`SockWrapError::FrameTooLarge`].
+    #[cfg_attr(feature = "tracing", tracing::instrument(skip(self, req), fields(len = req.len()), err))]
     pub async fn request_reply(&self, req: &[u8], timeout: Duration) -> Result<Bytes> {
         if timeout.is_zero() {
             return Err(SockWrapError::Io(io::Error::new(
@@ -310,5 +350,136 @@ impl AsyncTcpStreamConn {
         reader.set_max_frame_size(max_size);
         writer.set_max_frame_size(max_size);
         Ok((reader, writer))
+    }
+
+    /// Serialize `msg` with `postcard` and send it as a length-prefixed frame.
+    ///
+    /// # Errors
+    /// Returns [`SockWrapError::Postcard`], [`SockWrapError::StreamCorrupted`],
+    /// [`SockWrapError::FrameTooLarge`], or [`SockWrapError::Io`].
+    #[cfg(feature = "postcard")]
+    pub async fn send_postcard<T: Serialize>(&self, msg: &T) -> Result<()> {
+        let bytes = crate::codec::postcard_codec::to_vec(msg)?;
+        self.send_frame(&bytes).await
+    }
+
+    /// Serialize `msg` into caller-provided `buf` with `postcard` (zero heap allocation)
+    /// and send it as a length-prefixed frame.
+    ///
+    /// # Errors
+    /// Returns [`SockWrapError::Postcard`], [`SockWrapError::StreamCorrupted`],
+    /// [`SockWrapError::FrameTooLarge`], or [`SockWrapError::Io`].
+    #[cfg(feature = "postcard")]
+    pub async fn send_postcard_with_buf<T: Serialize>(&self, msg: &T, buf: &mut [u8]) -> Result<()> {
+        let encoded = crate::codec::postcard_codec::to_slice(msg, buf)?;
+        self.send_frame(encoded).await
+    }
+
+    /// Receive a length-prefixed frame and deserialize it as `T` using `postcard`.
+    ///
+    /// # Errors
+    /// Returns [`SockWrapError::Postcard`], [`SockWrapError::StreamCorrupted`],
+    /// [`SockWrapError::FrameTooLarge`], or [`SockWrapError::Io`].
+    #[cfg(feature = "postcard")]
+    pub async fn recv_postcard<T: DeserializeOwned>(&self) -> Result<T> {
+        let bytes = self.recv_frame().await?;
+        crate::codec::postcard_codec::from_bytes(&bytes)
+    }
+
+    /// Send a `postcard`-encoded request frame and decode the reply frame within `timeout`.
+    ///
+    /// # Errors
+    /// Returns [`SockWrapError::Postcard`], [`SockWrapError::StreamCorrupted`],
+    /// [`SockWrapError::FrameTooLarge`], or [`SockWrapError::Io`].
+    #[cfg(feature = "postcard")]
+    pub async fn request_reply_postcard<Req, Resp>(
+        &self,
+        req: &Req,
+        timeout: Duration,
+    ) -> Result<Resp>
+    where
+        Req: Serialize,
+        Resp: DeserializeOwned,
+    {
+        let req_bytes = crate::codec::postcard_codec::to_vec(req)?;
+        let resp_bytes = self.request_reply(&req_bytes, timeout).await?;
+        crate::codec::postcard_codec::from_bytes(&resp_bytes)
+    }
+
+    /// Serialize `msg` with `rkyv` and send it as a length-prefixed frame.
+    ///
+    /// # Errors
+    /// Returns [`SockWrapError::Rkyv`], [`SockWrapError::StreamCorrupted`],
+    /// [`SockWrapError::FrameTooLarge`], or [`SockWrapError::Io`].
+    #[cfg(feature = "rkyv")]
+    pub async fn send_rkyv<T>(&self, msg: &T) -> Result<()>
+    where
+        T: for<'a> RkyvSerialize<HighSerializer<AlignedVec, ArenaHandle<'a>, RancorError>>,
+    {
+        let bytes = crate::codec::rkyv_codec::to_bytes(msg)?;
+        self.send_frame(&bytes).await
+    }
+
+    /// Receive a length-prefixed frame into a 16-byte aligned buffer (`AlignedVec`).
+    ///
+    /// # Errors
+    /// Returns [`SockWrapError::StreamCorrupted`], [`SockWrapError::FrameTooLarge`],
+    /// or [`SockWrapError::Io`].
+    #[cfg(feature = "rkyv")]
+    pub async fn recv_frame_aligned(&self, buf: &mut AlignedVec) -> Result<usize> {
+        let frame = self.recv_frame().await?;
+        buf.clear();
+        buf.extend_from_slice(&frame);
+        Ok(frame.len())
+    }
+
+    /// Receive a length-prefixed frame into `buf`, validate it with `bytecheck`, and borrow
+    /// `&Archived<T>` directly without deserializing into an owned `T`.
+    ///
+    /// # Errors
+    /// Returns [`SockWrapError::Rkyv`], [`SockWrapError::StreamCorrupted`],
+    /// [`SockWrapError::FrameTooLarge`], or [`SockWrapError::Io`].
+    #[cfg(feature = "rkyv")]
+    pub async fn recv_rkyv_borrowed<'a, T>(&self, buf: &'a mut AlignedVec) -> Result<&'a Archived<T>>
+    where
+        T: Archive,
+        Archived<T>: 'a + for<'b> CheckBytes<HighValidator<'b, RancorError>>,
+    {
+        let n = self.recv_frame_aligned(buf).await?;
+        crate::codec::rkyv_codec::access::<T>(&buf[..n])
+    }
+
+    /// Receive a length-prefixed frame, validate it, and deserialize `T` using `rkyv`.
+    ///
+    /// # Errors
+    /// Returns [`SockWrapError::Rkyv`], [`SockWrapError::StreamCorrupted`],
+    /// [`SockWrapError::FrameTooLarge`], or [`SockWrapError::Io`].
+    #[cfg(feature = "rkyv")]
+    pub async fn recv_rkyv<T>(&self) -> Result<T>
+    where
+        T: Archive,
+        Archived<T>: for<'a> CheckBytes<HighValidator<'a, RancorError>>
+            + RkyvDeserialize<T, HighDeserializer<RancorError>>,
+    {
+        let bytes = self.recv_frame().await?;
+        crate::codec::rkyv_codec::from_bytes(&bytes)
+    }
+
+    /// Send an `rkyv`-encoded request frame and decode the reply frame within `timeout`.
+    ///
+    /// # Errors
+    /// Returns [`SockWrapError::Rkyv`], [`SockWrapError::StreamCorrupted`],
+    /// [`SockWrapError::FrameTooLarge`], or [`SockWrapError::Io`].
+    #[cfg(feature = "rkyv")]
+    pub async fn request_reply_rkyv<Req, Resp>(&self, req: &Req, timeout: Duration) -> Result<Resp>
+    where
+        Req: for<'a> RkyvSerialize<HighSerializer<AlignedVec, ArenaHandle<'a>, RancorError>>,
+        Resp: Archive,
+        Archived<Resp>: for<'a> CheckBytes<HighValidator<'a, RancorError>>
+            + RkyvDeserialize<Resp, HighDeserializer<RancorError>>,
+    {
+        let req_bytes = crate::codec::rkyv_codec::to_bytes(req)?;
+        let resp_bytes = self.request_reply(&req_bytes, timeout).await?;
+        crate::codec::rkyv_codec::from_bytes(&resp_bytes)
     }
 }
