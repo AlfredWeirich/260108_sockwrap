@@ -35,6 +35,13 @@ pub enum SockWrapError {
     #[error("stream framing desynchronized; connection must be closed")]
     StreamCorrupted,
 
+    /// Attempted to split an async connection handle while other clones are still alive.
+    ///
+    /// Available when the `tokio` Cargo feature is enabled.
+    #[cfg(feature = "tokio")]
+    #[error("cannot split connection handle while other clones exist")]
+    HandleShared,
+
     /// A `postcard` serialization or deserialization error.
     ///
     /// Available when the `postcard` Cargo feature is enabled.

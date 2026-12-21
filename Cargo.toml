@@ -13,15 +13,19 @@ categories = ["network-programming", "os::unix-apis"]
 default = []
 postcard = ["dep:postcard", "dep:serde"]
 rkyv = ["dep:rkyv"]
+tokio = ["dep:tokio", "dep:bytes"]
 
 [dependencies]
 thiserror = "2"
 serde = { version = "1", optional = true }
-postcard = { version = "1", features = ["use-std"], optional = true }
+postcard = { version = "1", default-features = false, features = ["use-std"], optional = true }
 rkyv = { version = "0.8", optional = true }
+tokio = { version = "1", features = ["net", "io-util", "sync", "time", "fs"], optional = true }
+bytes = { version = "1", optional = true }
 
 [dev-dependencies]
 serde = { version = "1", features = ["derive"] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 
 [[example]]
 name = "codec_postcard"

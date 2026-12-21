@@ -24,6 +24,8 @@
 //!   `request_reply_postcard` across all socket types, plus [`codec`] helpers.
 //! - `rkyv` — enables `send_rkyv`, `recv_rkyv`, `reply_rkyv`, and `request_reply_rkyv`
 //!   across all socket types, plus validated zero-copy access helpers in [`codec`].
+//! - `tokio` — enables cancel-safe asynchronous framed TCP & Unix streams (`async_io`)
+//!   backed by `tokio` and `bytes::Bytes` / `BytesMut`, including lock-free `into_split()`.
 //!
 //! ## Design Guarantees
 //! - **RAII cleanup:** bound Unix socket files are unlinked automatically when the last
@@ -81,6 +83,8 @@
 #[cfg(not(unix))]
 compile_error!("sockwrap requires a Unix-like operating system (Linux, macOS, BSD)");
 
+#[cfg(feature = "tokio")]
+pub mod async_io;
 pub mod codec;
 pub mod datagram;
 pub mod error;
@@ -107,6 +111,13 @@ pub use error::{Result, SockWrapError};
 pub use stream::framing::DEFAULT_MAX_FRAME_SIZE;
 pub use stream::tcp::{TcpStreamConn, TcpStreamListener};
 pub use stream::unix::{UnixStreamConn, UnixStreamListener};
+
+#[cfg(feature = "tokio")]
+pub use async_io::{
+    AsyncFrameReader, AsyncFrameWriter, AsyncTcpReadHalf, AsyncTcpStreamConn,
+    AsyncTcpStreamListener, AsyncTcpWriteHalf, AsyncUnixReadHalf, AsyncUnixStreamConn,
+    AsyncUnixStreamListener, AsyncUnixWriteHalf,
+};
 
 #[cfg(test)]
 mod tests {
@@ -1166,5 +1177,228 @@ mod tests {
         // Full deserialization from arbitrary slice
         let decoded: Msg = codec::rkyv_codec::from_bytes(&encoded).unwrap();
         assert_eq!(decoded, input);
+    }
+
+    #[cfg(feature = "tokio")]
+    #[tokio::test]
+    async fn test_async_tcp_stream_roundtrip_and_request_reply() {
+        let listener = AsyncTcpStreamListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server_task = tokio::spawn(async move {
+            let (conn, _) = listener.accept().await.unwrap();
+            let req = conn.recv_frame().await.unwrap();
+            conn.send_frame(&req).await.unwrap();
+            conn.shutdown().await.unwrap();
+        });
+
+        let client = AsyncTcpStreamConn::connect_timeout(addr, Duration::from_secs(1))
+            .await
+            .unwrap();
+        client.set_nodelay(true).await.unwrap();
+        assert!(client.local_addr().is_some());
+        assert_eq!(client.peer_addr(), Some(addr));
+
+        let resp = client
+            .request_reply(b"async-tcp-hello", Duration::from_secs(1))
+            .await
+            .unwrap();
+        assert_eq!(&resp[..], b"async-tcp-hello");
+        server_task.await.unwrap();
+    }
+
+    #[cfg(feature = "tokio")]
+    #[tokio::test]
+    async fn test_async_unix_stream_roundtrip_close_and_active_guard() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let path = unique_tmp_socket_path("async_uds_stream");
+        let listener = AsyncUnixStreamListener::bind(&path).await.unwrap();
+        listener.set_mode(0o600).await.unwrap();
+        let mode = fs::symlink_metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+
+        // Binding a second active listener on the same path must fail with AddrInUse.
+        let err = AsyncUnixStreamListener::bind(&path).await.unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::AddrInUse);
+
+        let l = listener.clone();
+        let server_task = tokio::spawn(async move {
+            // Note: the `AddrInUse` liveness probe above briefly connected and closed;
+            // loop past any zero-byte probe connection until the real client sends a frame.
+            loop {
+                let (conn, _) = l.accept().await.unwrap();
+                match conn.recv_frame().await {
+                    Ok(req) => {
+                        conn.send_frame(&req).await.unwrap();
+                        break;
+                    }
+                    Err(SockWrapError::Io(e))
+                        if e.kind() == std::io::ErrorKind::UnexpectedEof =>
+                    {
+                        continue;
+                    }
+                    Err(e) => panic!("unexpected server error: {e}"),
+                }
+            }
+        });
+
+        let client = AsyncUnixStreamConn::connect(&path).await.unwrap();
+        let resp = client
+            .request_reply(b"async-uds-hello", Duration::from_secs(1))
+            .await
+            .unwrap();
+        assert_eq!(&resp[..], b"async-uds-hello");
+        server_task.await.unwrap();
+
+        // Explicit non-blocking async close unlinks the socket file.
+        listener.close().await.unwrap();
+        assert!(!path.exists());
+    }
+
+    #[cfg(feature = "tokio")]
+    #[tokio::test]
+    async fn test_async_recv_frame_cancel_safe_mid_header_and_mid_payload() {
+        use tokio::io::AsyncWriteExt;
+        use tokio::net::TcpListener;
+
+        let raw_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = raw_listener.local_addr().unwrap();
+
+        let payload = b"hello-cancel-safe!";
+        let len_be = (payload.len() as u32).to_be_bytes();
+
+        let peer_task = tokio::spawn(async move {
+            let (mut sock, _) = raw_listener.accept().await.unwrap();
+            // 1) Send only first 2 bytes of header, then pause so receiver cancels mid-header.
+            sock.write_all(&len_be[..2]).await.unwrap();
+            sock.flush().await.unwrap();
+            tokio::time::sleep(Duration::from_millis(50)).await;
+
+            // 2) Send remaining 2 header bytes + first 6 payload bytes, then pause so receiver cancels mid-payload.
+            sock.write_all(&len_be[2..]).await.unwrap();
+            sock.write_all(&payload[..6]).await.unwrap();
+            sock.flush().await.unwrap();
+            tokio::time::sleep(Duration::from_millis(50)).await;
+
+            // 3) Send the remaining payload bytes.
+            sock.write_all(&payload[6..]).await.unwrap();
+            sock.flush().await.unwrap();
+        });
+
+        let conn = AsyncTcpStreamConn::connect(addr).await.unwrap();
+        let (mut reader, _writer) = conn.into_split().unwrap();
+
+        // Cancel #1: mid-header
+        let r1 = tokio::time::timeout(Duration::from_millis(20), reader.recv_frame()).await;
+        assert!(r1.is_err(), "expected timeout mid-header");
+        assert!(!reader.is_corrupted());
+
+        // Cancel #2: mid-payload
+        let r2 = tokio::time::timeout(Duration::from_millis(45), reader.recv_frame()).await;
+        assert!(r2.is_err(), "expected timeout mid-payload");
+        assert!(!reader.is_corrupted());
+
+        // Completion #3: all buffered bytes are intact and the full frame decodes cleanly!
+        let frame = tokio::time::timeout(Duration::from_secs(1), reader.recv_frame())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(&frame[..], payload);
+        assert!(!reader.is_corrupted());
+        peer_task.await.unwrap();
+    }
+
+    #[cfg(feature = "tokio")]
+    #[tokio::test]
+    async fn test_async_into_split_and_shared_handle_error() {
+        let listener = AsyncTcpStreamListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server_task = tokio::spawn(async move {
+            let (conn, _) = listener.accept().await.unwrap();
+            let (mut r, mut w) = conn.into_split().unwrap();
+            let msg = r.recv_frame().await.unwrap();
+            w.send_frame(&msg).await.unwrap();
+        });
+
+        let client = AsyncTcpStreamConn::connect(addr).await.unwrap();
+        let cloned = client.clone();
+
+        // Cannot split while another clone exists.
+        assert!(matches!(
+            cloned.into_split(),
+            Err(SockWrapError::HandleShared)
+        ));
+
+        // Now `client` is the sole owner -> split succeeds.
+        let (mut reader, mut writer) = client.into_split().unwrap();
+        writer.send_frame(b"split-ok").await.unwrap();
+        let reply = reader.recv_frame().await.unwrap();
+        assert_eq!(&reply[..], b"split-ok");
+        server_task.await.unwrap();
+    }
+
+    #[cfg(feature = "tokio")]
+    #[tokio::test]
+    async fn test_async_frame_too_large_and_zero_timeout() {
+        let listener = AsyncTcpStreamListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server_task = tokio::spawn(async move {
+            let (conn, _) = listener.accept().await.unwrap();
+            conn.send_frame(&[0x42; 32]).await.unwrap();
+        });
+
+        let client = AsyncTcpStreamConn::connect(addr)
+            .await
+            .unwrap()
+            .with_max_frame_size(8);
+
+        // Zero timeout fails immediately without sending.
+        let zero_err = client
+            .request_reply(b"nope", Duration::ZERO)
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            zero_err,
+            SockWrapError::Io(ref e) if e.kind() == std::io::ErrorKind::InvalidInput
+        ));
+
+        // Oversized incoming frame returns FrameTooLarge and corrupts the reader.
+        let err = client.recv_frame().await.unwrap_err();
+        assert!(matches!(
+            err,
+            SockWrapError::FrameTooLarge { len: 32, max: 8 }
+        ));
+        assert!(client.is_corrupted().await);
+        assert!(matches!(
+            client.recv_frame().await,
+            Err(SockWrapError::StreamCorrupted)
+        ));
+        server_task.await.unwrap();
+    }
+
+    #[cfg(feature = "tokio")]
+    #[tokio::test]
+    async fn test_sync_async_tcp_wire_compatibility() {
+        let listener = AsyncTcpStreamListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        // Sync client talking to an Async server!
+        let sync_thread = thread::spawn(move || {
+            let sync_client = TcpStreamConn::connect(addr).unwrap();
+            sync_client
+                .request_reply(b"sync-to-async", Duration::from_secs(1))
+                .unwrap()
+        });
+
+        let (async_conn, _) = listener.accept().await.unwrap();
+        let req = async_conn.recv_frame().await.unwrap();
+        assert_eq!(&req[..], b"sync-to-async");
+        async_conn.send_frame(b"async-to-sync").await.unwrap();
+
+        let sync_reply = sync_thread.join().unwrap();
+        assert_eq!(sync_reply, b"async-to-sync");
     }
 }
