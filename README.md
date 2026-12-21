@@ -7,6 +7,8 @@ sockets on Unix-like operating systems (Linux, macOS, BSD).
 **length-prefixed framed stream** sockets (`UnixStream`, `TcpStream`), with opt-in binary
 serialization via `postcard` and `rkyv`.
 
+> **Note (Async / Tokio):** `sockwrap` currently provides **synchronous** (`std::net` / `std::os::unix::net`) sockets only — `tokio` async streams and datagrams are not yet supported and are planned for a future release. If calling from a Tokio runtime, offload blocking calls via `tokio::task::spawn_blocking`.
+
 ## Features
 
 - **Unix Domain Datagrams** (`UnixServer` / `Server`, `UnixClientBound` / `ClientBound`, `UnixClientUnbound` / `ClientUnbound`)
