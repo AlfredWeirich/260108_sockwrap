@@ -159,6 +159,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "otp-actor"
+version = "0.4.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "19a98b4f2c51b81a227c58e8c3ea1e590cbfd7df322b6160e7dddf5550719e40"
+dependencies = [
+ "thiserror",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
 name = "pin-project-lite"
 version = "0.2.19"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -325,6 +336,7 @@ name = "sockwrap"
 version = "0.3.0"
 dependencies = [
  "bytes",
+ "otp-actor",
  "postcard",
  "rkyv",
  "serde",

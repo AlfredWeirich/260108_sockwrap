@@ -26,6 +26,7 @@ bytes = { version = "1", optional = true }
 tracing = { version = "0.1", optional = true }
 
 [dev-dependencies]
+otp-actor = "0.4"
 serde = { version = "1", features = ["derive"] }
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 
@@ -44,6 +45,10 @@ required-features = ["tokio"]
 [[example]]
 name = "tokio_codecs"
 required-features = ["tokio", "postcard", "rkyv"]
+
+[[example]]
+name = "otp_actor_bridge"
+required-features = ["tokio", "postcard"]
 
 [package.metadata.docs.rs]
 all-features = true

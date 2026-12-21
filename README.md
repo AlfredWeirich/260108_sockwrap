@@ -95,6 +95,7 @@ More runnable examples are in [`examples/`](examples/):
 - `cargo run --example codec_rkyv --features rkyv`
 - `cargo run --example tokio_tcp_actor --features tokio`
 - `cargo run --example tokio_codecs --features "tokio postcard rkyv"`
+- `cargo run --example otp_actor_bridge --features "tokio postcard"`
 
 ## Testing & Documentation
 
