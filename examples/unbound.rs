@@ -5,7 +5,7 @@ use std::sync::{
 use std::thread;
 use std::time::Duration;
 
-use datagramm::{ClientUnbound, Server, unique_tmp_socket_path};
+use sockwrap::{ClientUnbound, Server, unique_tmp_socket_path};
 
 fn main() -> std::io::Result<()> {
     // Generate a unique, filesystem-based socket path under the system temp directory.

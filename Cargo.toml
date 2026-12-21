@@ -1,9 +1,30 @@
 [package]
 name = "sockwrap"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
-description = "A zero-dependency wrapper for Unix Domain datagram sockets with RAII cleanup and thread-safe request/reply support."
-keywords = ["unix-socket", "datagram", "uds", "ipc", "networking"]
+license = "MIT OR Apache-2.0"
+description = "A wrapper for Unix & IP datagram and framed stream sockets with RAII cleanup, thread-safe request/reply, and optional postcard/rkyv serialization."
+keywords = ["unix-socket", "datagram", "udp", "tcp", "ipc"]
 categories = ["network-programming", "os::unix-apis"]
 
+[features]
+default = []
+postcard = ["dep:postcard", "dep:serde"]
+rkyv = ["dep:rkyv"]
+
 [dependencies]
+thiserror = "2"
+serde = { version = "1", optional = true }
+postcard = { version = "1", features = ["use-std"], optional = true }
+rkyv = { version = "0.8", optional = true }
+
+[dev-dependencies]
+serde = { version = "1", features = ["derive"] }
+
+[[example]]
+name = "codec_postcard"
+required-features = ["postcard"]
+
+[[example]]
+name = "codec_rkyv"
+required-features = ["rkyv"]
