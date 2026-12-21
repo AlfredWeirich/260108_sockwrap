@@ -29,3 +29,8 @@ required-features = ["postcard"]
 [[example]]
 name = "codec_rkyv"
 required-features = ["rkyv"]
+
+[package.metadata.docs.rs]
+all-features = true
+rustdoc-args = ["--cfg", "docsrs"]
+targets = ["x86_64-unknown-linux-gnu", "aarch64-apple-darwin"]
