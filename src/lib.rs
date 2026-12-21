@@ -1,26 +1,47 @@
 //! # sockwrap
 //!
-//! A wrapper for Unix Domain & IP **datagram** and **length-prefixed framed stream** sockets
-//! on Unix-like operating systems (Linux, macOS, BSD).
+//! An ergonomic, thread-safe wrapper around standard-library **Unix Domain** and **IP**
+//! sockets on Unix-like operating systems (Linux, macOS, BSD).
 //!
-//! ## What this crate provides
-//! - **Unix Domain Datagrams** ([`datagram::unix`]): [`UnixServer`] (alias [`Server`]),
-//!   [`UnixClientBound`] (alias [`ClientBound`]), [`UnixClientUnbound`] (alias [`ClientUnbound`]).
-//! - **UDP Datagrams** ([`datagram::udp`]): [`UdpServer`], [`UdpClient`].
-//! - **Framed Unix Streams** ([`stream::unix`]): [`UnixStreamListener`], [`UnixStreamConn`].
-//! - **Framed TCP Streams** ([`stream::tcp`]): [`TcpStreamListener`], [`TcpStreamConn`].
-//! - **Optional Serialization** ([`codec`]): opt-in `postcard` (`--features postcard`) and
-//!   `rkyv` (`--features rkyv`) support.
+//! `sockwrap` covers both **datagram** sockets (message-oriented, connectionless) and
+//! **length-prefixed framed stream** sockets (connection-oriented, `u32` big-endian framing),
+//! with opt-in binary serialization via `postcard` and `rkyv`.
 //!
-//! ## Design goals
-//! - **RAII cleanup**: bound Unix socket paths are removed on drop unless persisted.
-//! - **Safe stale-socket cleanup**: refuses to delete non-socket files on `bind()`.
-//! - **Thread-safe receive semantics**: `recv_from` / `recv_frame` and `request_reply` are serialized.
-//! - **Timeout hygiene**: `request_reply` temporarily overrides the read timeout and restores
-//!   the exact base `Duration` without precision loss or races.
+//! ## Transport Overview
 //!
-//! ## Example
+//! | Transport | Module | Types | Message Boundaries | RAII File Cleanup |
+//! |---|---|---|---|---|
+//! | Unix Domain Datagram | [`datagram::unix`] | [`UnixServer`] ([`Server`]), [`UnixClientBound`] ([`ClientBound`]), [`UnixClientUnbound`] ([`ClientUnbound`]) | Native datagrams | Yes (unless [`UnixServer::persist`]) |
+//! | UDP Datagram (IPv4/IPv6) | [`datagram::udp`] | [`UdpServer`], [`UdpClient`] | Native datagrams | N/A |
+//! | Framed Unix Stream | [`stream::unix`] | [`UnixStreamListener`], [`UnixStreamConn`] | `u32` BE length prefix | Yes (unless [`UnixStreamListener::persist`]) |
+//! | Framed TCP Stream | [`stream::tcp`] | [`TcpStreamListener`], [`TcpStreamConn`] | `u32` BE length prefix | N/A |
+//!
+//! ## Cargo Features
+//!
+//! Default features are empty (`default = []`), keeping the core dependency footprint minimal.
+//!
+//! - `postcard` — enables `send_postcard`, `recv_postcard`, `reply_postcard`, and
+//!   `request_reply_postcard` across all socket types, plus [`codec`] helpers.
+//! - `rkyv` — enables `send_rkyv`, `recv_rkyv`, `reply_rkyv`, and `request_reply_rkyv`
+//!   across all socket types, plus validated zero-copy access helpers in [`codec`].
+//!
+//! ## Design Guarantees
+//! - **RAII cleanup:** bound Unix socket files are unlinked automatically when the last
+//!   cloned handle drops, unless `persist()` was called.
+//! - **Safe stale-socket cleanup:** `bind()` only removes an existing filesystem entry if it
+//!   is actually a Unix socket (`FileTypeExt::is_socket`), preventing accidental deletion of
+//!   regular files.
+//! - **Serialized receives & writes:** handles are cheaply `Clone`-able (`Arc`-backed).
+//!   Concurrent receives and `request_reply()` sequences are serialized internally, and
+//!   framed stream writes are serialized so frames never interleave.
+//! - **Exact timeout hygiene:** `request_reply()` temporarily overrides the read timeout and
+//!   restores the exact base `Option<Duration>` under the receive lock without sub-millisecond
+//!   truncation or race conditions.
+//!
+//! ## Quick Start (Unix Domain Datagram)
+//!
 //! ```no_run
+//! use std::time::Duration;
 //! use sockwrap::{ClientBound, Server, unique_tmp_socket_path};
 //!
 //! let server_path = unique_tmp_socket_path("example_srv");
@@ -33,6 +54,26 @@
 //! let (n, peer) = server.recv_from(&mut buf)?;
 //! server.reply(&buf[..n], &peer)?;
 //! # Ok::<(), std::io::Error>(())
+//! ```
+//!
+//! ## Quick Start (Framed TCP Stream)
+//!
+//! ```no_run
+//! use std::time::Duration;
+//! use sockwrap::{TcpStreamConn, TcpStreamListener};
+//!
+//! let listener = TcpStreamListener::bind("127.0.0.1:0")?;
+//! let addr = listener.local_addr()?;
+//!
+//! let client = TcpStreamConn::connect(addr)?;
+//! let (server_conn, _peer) = listener.accept()?;
+//!
+//! client.send_frame(b"ping")?;
+//! let req = server_conn.recv_frame()?;
+//! server_conn.send_frame(&req)?;
+//! let reply = client.recv_frame()?;
+//! assert_eq!(reply, b"ping");
+//! # Ok::<(), sockwrap::SockWrapError>(())
 //! ```
 
 #![warn(missing_docs)]
@@ -156,7 +197,7 @@ mod tests {
     #[test]
     fn test_timeout_restoration() {
         // Bind a real server that intentionally never replies so `request_reply`
-        // actually sends, sets the 10ms timeout, times out, and restores the 200ms base timeout.
+        // actually sends, sets the 20ms timeout, times out, and restores the 200ms base timeout.
         let silent_srv = Server::bind(unique_tmp_socket_path("silent_srv")).unwrap();
         let client = ClientBound::bind_tmp("timeout_restore").unwrap();
         client

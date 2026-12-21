@@ -1,4 +1,8 @@
-//! Framed Unix Domain stream listener and connection wrappers with RAII cleanup.
+//! Framed Unix Domain stream (`SOCK_STREAM`) listener and connection wrappers.
+//!
+//! [`UnixStreamListener`] provides RAII socket-file cleanup and safe stale-socket removal,
+//! while [`UnixStreamConn`] provides thread-safe, length-prefixed message exchange over an
+//! established Unix stream connection.
 
 use std::fs;
 use std::io;
@@ -43,7 +47,10 @@ impl Drop for SharedUnixListener {
     }
 }
 
-/// A Unix Domain stream listener bound to a filesystem path with RAII cleanup.
+/// A Unix Domain stream listener bound to a filesystem pathname with RAII cleanup.
+///
+/// Cloning is cheap (`Arc`-backed). The bound socket file is removed automatically when the
+/// last handle drops unless [`persist`](Self::persist) is called.
 #[derive(Debug, Clone)]
 pub struct UnixStreamListener {
     inner: Arc<SharedUnixListener>,
@@ -52,7 +59,12 @@ pub struct UnixStreamListener {
 impl UnixStreamListener {
     /// Bind a Unix stream listener to `path`.
     ///
-    /// Safely removes a stale Unix socket file if present; refuses to remove regular files.
+    /// Safely removes a stale Unix socket file if present; refuses to delete regular files.
+    ///
+    /// # Errors
+    /// - `InvalidInput` if `path` is 100 bytes or longer.
+    /// - `AlreadyExists` if a non-socket file exists at `path`.
+    /// - Any OS error from [`UnixListener::bind`].
     pub fn bind<P: AsRef<Path>>(path: P) -> io::Result<Self> {
         let path = path.as_ref().to_path_buf();
         prepare_unix_socket_path(&path)?;
@@ -67,7 +79,7 @@ impl UnixStreamListener {
         })
     }
 
-    /// Configure the maximum frame size inherited by accepted connections.
+    /// Configure the maximum frame size (in bytes) inherited by accepted [`UnixStreamConn`]s.
     #[must_use]
     pub fn with_max_frame_size(self, max_bytes: usize) -> Self {
         self.inner
@@ -82,17 +94,23 @@ impl UnixStreamListener {
         &self.inner.path
     }
 
-    /// Prevent automatic removal of the socket file on drop.
+    /// Prevent automatic removal of the socket file when the last handle drops.
     pub fn persist(&self) {
         self.inner.unlink_on_drop.store(false, Ordering::Relaxed);
     }
 
     /// Move the listener into or out of nonblocking mode.
+    ///
+    /// # Errors
+    /// Returns any OS error from [`UnixListener::set_nonblocking`].
     pub fn set_nonblocking(&self, nonblocking: bool) -> io::Result<()> {
         self.inner.listener.set_nonblocking(nonblocking)
     }
 
     /// Accept a new incoming connection, returning a framed [`UnixStreamConn`] and peer address.
+    ///
+    /// # Errors
+    /// Returns any OS error from [`UnixListener::accept`].
     pub fn accept(&self) -> io::Result<(UnixStreamConn, SocketAddr)> {
         let (stream, addr) = self.inner.listener.accept()?;
         let max_frame_size = self.inner.max_frame_size.load(Ordering::Relaxed);
@@ -120,20 +138,29 @@ struct SharedUnixConn {
     max_frame_size: AtomicUsize,
 }
 
-/// A framed Unix Domain stream connection supporting length-prefixed messages.
+/// A thread-safe, length-prefixed Unix Domain stream connection.
+///
+/// Cloning is cheap (`Arc`-backed). Separate internal read and write locks allow full-duplex
+/// concurrent sends and receives without interleaving frame bytes, while [`request_reply`]
+/// acquires them in a fixed order to prevent deadlocks.
+///
+/// [`request_reply`]: Self::request_reply
 #[derive(Debug, Clone)]
 pub struct UnixStreamConn {
     inner: Arc<SharedUnixConn>,
 }
 
 impl UnixStreamConn {
-    /// Connect to a Unix stream listener at `path`.
+    /// Connect to a Unix stream listener at `path` using [`DEFAULT_MAX_FRAME_SIZE`].
+    ///
+    /// # Errors
+    /// Returns any OS error from [`UnixStream::connect`].
     pub fn connect<P: AsRef<Path>>(path: P) -> io::Result<Self> {
         let stream = UnixStream::connect(path)?;
         Ok(Self::from_std(stream, DEFAULT_MAX_FRAME_SIZE))
     }
 
-    /// Wrap an existing `std::os::unix::net::UnixStream` with the given max frame size.
+    /// Wrap an existing [`UnixStream`] with an explicit maximum frame size in bytes.
     #[must_use]
     pub fn from_std(stream: UnixStream, max_frame_size: usize) -> Self {
         Self {
@@ -146,27 +173,31 @@ impl UnixStreamConn {
         }
     }
 
-    /// Configure the maximum frame size for this connection (builder style).
+    /// Configure the maximum frame size in bytes (builder style).
     #[must_use]
     pub fn with_max_frame_size(self, max_bytes: usize) -> Self {
         self.set_max_frame_size(max_bytes);
         self
     }
 
-    /// Update the maximum frame size for this connection.
+    /// Update the maximum frame size in bytes for subsequent sends and receives.
     pub fn set_max_frame_size(&self, max_bytes: usize) {
         self.inner
             .max_frame_size
             .store(max_bytes, Ordering::Relaxed);
     }
 
-    /// Return the configured maximum frame size in bytes.
+    /// Return the currently configured maximum frame size in bytes.
     #[must_use]
     pub fn max_frame_size(&self) -> usize {
         self.inner.max_frame_size.load(Ordering::Relaxed)
     }
 
-    /// Send a single length-prefixed frame.
+    /// Send a single length-prefixed frame containing `payload`.
+    ///
+    /// # Errors
+    /// Returns [`SockWrapError::FrameTooLarge`], [`SockWrapError::LockPoisoned`],
+    /// or [`SockWrapError::Io`].
     pub fn send_frame(&self, payload: &[u8]) -> Result<()> {
         let _wguard = self
             .inner
@@ -177,7 +208,11 @@ impl UnixStreamConn {
         write_frame(&mut stream, payload, self.max_frame_size())
     }
 
-    /// Receive a single length-prefixed frame into a new `Vec<u8>`.
+    /// Receive a single length-prefixed frame into a newly allocated `Vec<u8>`.
+    ///
+    /// # Errors
+    /// Returns [`SockWrapError::FrameTooLarge`], [`SockWrapError::LockPoisoned`],
+    /// or [`SockWrapError::Io`] (including `UnexpectedEof` if the peer closed the connection).
     pub fn recv_frame(&self) -> Result<Vec<u8>> {
         let _rguard = self
             .inner
@@ -189,6 +224,12 @@ impl UnixStreamConn {
     }
 
     /// Receive a single length-prefixed frame into `buf`, reusing its allocation.
+    ///
+    /// Returns the number of payload bytes read.
+    ///
+    /// # Errors
+    /// Returns [`SockWrapError::FrameTooLarge`], [`SockWrapError::LockPoisoned`],
+    /// or [`SockWrapError::Io`].
     pub fn recv_frame_into(&self, buf: &mut Vec<u8>) -> Result<usize> {
         let _rguard = self
             .inner
@@ -199,7 +240,14 @@ impl UnixStreamConn {
         read_frame_into(&mut stream, buf, self.max_frame_size())
     }
 
-    /// Send a request frame and wait for a single reply frame within `timeout`.
+    /// Send `req` as a frame and wait for a single reply frame within `timeout`.
+    ///
+    /// Temporarily overrides the read timeout under the receive lock and restores the
+    /// previously configured base timeout afterward.
+    ///
+    /// # Errors
+    /// Returns [`SockWrapError::FrameTooLarge`], [`SockWrapError::LockPoisoned`],
+    /// or [`SockWrapError::Io`] (e.g. on timeout or peer disconnect).
     pub fn request_reply(&self, req: &[u8], timeout: Duration) -> Result<Vec<u8>> {
         let base = self
             .inner
@@ -224,7 +272,11 @@ impl UnixStreamConn {
         result
     }
 
-    /// Set the read timeout and store it as the base timeout for restoration.
+    /// Set the read timeout and record it as the base timeout restored after
+    /// [`request_reply`](Self::request_reply).
+    ///
+    /// # Errors
+    /// Returns `InvalidInput` if `dur` is `Some(Duration::ZERO)`, or any OS error.
     pub fn set_read_timeout(&self, dur: Option<Duration>) -> io::Result<()> {
         let mut base = self
             .inner
@@ -237,28 +289,45 @@ impl UnixStreamConn {
     }
 
     /// Set the write timeout.
+    ///
+    /// # Errors
+    /// Returns `InvalidInput` if `dur` is `Some(Duration::ZERO)`, or any OS error.
     pub fn set_write_timeout(&self, dur: Option<Duration>) -> io::Result<()> {
         self.inner.stream.set_write_timeout(dur)
     }
 
     /// Move the underlying stream into or out of nonblocking mode.
+    ///
+    /// # Errors
+    /// Returns any OS error from [`UnixStream::set_nonblocking`].
     pub fn set_nonblocking(&self, nonblocking: bool) -> io::Result<()> {
         self.inner.stream.set_nonblocking(nonblocking)
     }
 
     /// Shut down the read, write, or both halves of this connection.
+    ///
+    /// # Errors
+    /// Returns any OS error from [`UnixStream::shutdown`].
     pub fn shutdown(&self, how: Shutdown) -> io::Result<()> {
         self.inner.stream.shutdown(how)
     }
 
-    /// Serialize `msg` with `postcard` and send it as a frame.
+    /// Serialize `msg` with `postcard` and send it as a length-prefixed frame.
+    ///
+    /// # Errors
+    /// Returns [`SockWrapError::Postcard`], [`SockWrapError::FrameTooLarge`],
+    /// [`SockWrapError::LockPoisoned`], or [`SockWrapError::Io`].
     #[cfg(feature = "postcard")]
     pub fn send_postcard<T: Serialize>(&self, msg: &T) -> Result<()> {
         let bytes = crate::codec::postcard_codec::to_vec(msg)?;
         self.send_frame(&bytes)
     }
 
-    /// Receive a frame and deserialize it with `postcard`.
+    /// Receive a length-prefixed frame and deserialize it as `T` using `postcard`.
+    ///
+    /// # Errors
+    /// Returns [`SockWrapError::FrameTooLarge`], [`SockWrapError::LockPoisoned`],
+    /// [`SockWrapError::Io`], or [`SockWrapError::Postcard`].
     #[cfg(feature = "postcard")]
     pub fn recv_postcard<T: DeserializeOwned>(&self) -> Result<T> {
         let bytes = self.recv_frame()?;
@@ -266,6 +335,10 @@ impl UnixStreamConn {
     }
 
     /// Send a `postcard`-encoded request frame and decode the reply frame within `timeout`.
+    ///
+    /// # Errors
+    /// Returns [`SockWrapError::Postcard`], [`SockWrapError::FrameTooLarge`],
+    /// [`SockWrapError::LockPoisoned`], or [`SockWrapError::Io`].
     #[cfg(feature = "postcard")]
     pub fn request_reply_postcard<Req, Resp>(&self, req: &Req, timeout: Duration) -> Result<Resp>
     where
@@ -277,7 +350,11 @@ impl UnixStreamConn {
         crate::codec::postcard_codec::from_bytes(&resp_bytes)
     }
 
-    /// Serialize `msg` with `rkyv` and send it as a frame.
+    /// Serialize `msg` with `rkyv` and send it as a length-prefixed frame.
+    ///
+    /// # Errors
+    /// Returns [`SockWrapError::Rkyv`], [`SockWrapError::FrameTooLarge`],
+    /// [`SockWrapError::LockPoisoned`], or [`SockWrapError::Io`].
     #[cfg(feature = "rkyv")]
     pub fn send_rkyv<T>(&self, msg: &T) -> Result<()>
     where
@@ -287,7 +364,11 @@ impl UnixStreamConn {
         self.send_frame(&bytes)
     }
 
-    /// Receive a frame and deserialize it with `rkyv`.
+    /// Receive a length-prefixed frame, validate it, and deserialize `T` using `rkyv`.
+    ///
+    /// # Errors
+    /// Returns [`SockWrapError::FrameTooLarge`], [`SockWrapError::LockPoisoned`],
+    /// [`SockWrapError::Io`], or [`SockWrapError::Rkyv`].
     #[cfg(feature = "rkyv")]
     pub fn recv_rkyv<T>(&self) -> Result<T>
     where
@@ -300,6 +381,10 @@ impl UnixStreamConn {
     }
 
     /// Send an `rkyv`-encoded request frame and decode the reply frame within `timeout`.
+    ///
+    /// # Errors
+    /// Returns [`SockWrapError::Rkyv`], [`SockWrapError::FrameTooLarge`],
+    /// [`SockWrapError::LockPoisoned`], or [`SockWrapError::Io`].
     #[cfg(feature = "rkyv")]
     pub fn request_reply_rkyv<Req, Resp>(&self, req: &Req, timeout: Duration) -> Result<Resp>
     where

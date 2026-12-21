@@ -3,6 +3,7 @@ name = "sockwrap"
 version = "0.2.0"
 edition = "2024"
 license = "MIT OR Apache-2.0"
+readme = "README.md"
 description = "A wrapper for Unix & IP datagram and framed stream sockets with RAII cleanup, thread-safe request/reply, and optional postcard/rkyv serialization."
 keywords = ["unix-socket", "datagram", "udp", "tcp", "ipc"]
 categories = ["network-programming", "os::unix-apis"]

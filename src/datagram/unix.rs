@@ -1,4 +1,11 @@
-//! Unix Domain datagram socket wrappers with RAII cleanup and thread-safe request/reply.
+//! Unix Domain datagram (`SOCK_DGRAM`) wrappers with RAII cleanup and serialized request/reply.
+//!
+//! This module provides three complementary handles:
+//! - [`UnixServer`]: binds to a known filesystem pathname and receives datagrams from peers.
+//! - [`UnixClientBound`]: binds to its own pathname (often via [`UnixClientBound::bind_tmp`])
+//!   so servers can send replies back.
+//! - [`UnixClientUnbound`]: creates an anonymous, send-only socket with no filesystem entry
+//!   (ideal for fire-and-forget logging or telemetry).
 
 use std::env;
 use std::fs;
@@ -33,21 +40,28 @@ static UNIQUE_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 /// Conservative maximum socket-path length in bytes.
 ///
-/// Many platforms impose limits on `sockaddr_un.sun_path` (often around ~104 bytes).
-/// This wrapper uses a conservative cap to fail fast with a clear error.
+/// Many Unix platforms cap `sockaddr_un.sun_path` at ~104–108 bytes.
+/// Enforcing a 100-byte limit fails fast with a clear `InvalidInput` error.
 pub(crate) const MAX_SOCK_PATH_LEN: usize = 100;
 
-/// Create a unique client socket path under the system temp directory.
+/// Generate a unique socket path under [`std::env::temp_dir`].
 ///
-/// The returned path is suitable for [`UnixClientBound::bind_tmp`]
-/// and avoids collisions between multiple instances and threads.
+/// Uniqueness is guaranteed across processes via the current PID and within the same
+/// process via a monotonic atomic counter, producing filenames of the form
+/// `<prefix>_<pid>_<counter>.sock`.
 ///
-/// ## How uniqueness is ensured
-/// - Uses the current process ID (PID)
-/// - Uses a monotonic per-process counter (`UNIQUE_COUNTER`)
+/// # Note on macOS Path Lengths
+/// On macOS, `env::temp_dir()` often returns a ~50-byte path (`/var/folders/.../T/`).
+/// Keep `prefix` short so the full path stays under 100 bytes.
 ///
-/// ## Example
-/// `prefix_12345_0.sock`, `prefix_12345_1.sock`, ...
+/// # Examples
+/// ```
+/// use sockwrap::unique_tmp_socket_path;
+///
+/// let p1 = unique_tmp_socket_path("cli");
+/// let p2 = unique_tmp_socket_path("cli");
+/// assert_ne!(p1, p2);
+/// ```
 #[must_use]
 pub fn unique_tmp_socket_path(prefix: &str) -> PathBuf {
     let mut path = env::temp_dir();
@@ -86,22 +100,12 @@ pub(crate) fn prepare_unix_socket_path(path: &Path) -> io::Result<()> {
     Ok(())
 }
 
-/// Shared, reference-counted socket state used by both servers and bound clients.
+/// Shared, reference-counted socket state used by [`UnixServer`] and [`UnixClientBound`].
 #[derive(Debug)]
 struct SharedState {
-    /// The underlying Unix datagram socket.
     sock: UnixDatagram,
-
-    /// Filesystem path the socket is bound to.
     path: PathBuf,
-
-    /// Controls whether `path` should be removed when the last reference is dropped.
     unlink_on_drop: AtomicBool,
-
-    /// Serializes receive operations and stores the configured "base" read timeout.
-    ///
-    /// Keeping the base timeout inside the lock prevents races between `set_read_timeout()`
-    /// and `request_reply()`, and preserves sub-millisecond `Duration` precision.
     recv_state: Mutex<Option<Duration>>,
 }
 
@@ -160,7 +164,6 @@ impl SharedState {
         self.sock.set_read_timeout(Some(timeout))?;
         let result = self.sock.recv_from(reply_buf);
 
-        // Restore original base timeout (best-effort).
         let _ = self.sock.set_read_timeout(*base);
         result
     }
@@ -170,21 +173,28 @@ impl SharedState {
 // UNIX DATAGRAM SERVER
 // ==============================================================================
 
-/// A Unix Domain Datagram server bound to a filesystem path.
+/// A Unix Domain datagram server bound to a filesystem pathname.
 ///
-/// ## Lifecycle & cleanup
-/// - By default, the socket file is removed when the last handle is dropped.
-/// - Call [`persist`](Self::persist) to disable automatic unlinking.
+/// Cloning a `UnixServer` is cheap (backed by [`Arc`]) and shares the same underlying
+/// socket and receive lock across threads.
+///
+/// # Lifecycle & Cleanup
+/// - By default, the bound socket file is removed (best-effort) when the last handle drops.
+/// - Call [`persist`](Self::persist) to keep the socket file on disk after drop.
 #[derive(Debug, Clone)]
 pub struct UnixServer {
     inner: Arc<SharedState>,
 }
 
 impl UnixServer {
-    /// Bind a server socket to `path`.
+    /// Bind a new Unix Domain datagram server to `path`.
     ///
-    /// If a stale Unix socket file exists at `path`, it is removed first.
-    /// Returns `AlreadyExists` if a non-socket file exists at `path`.
+    /// If a stale Unix socket file already exists at `path`, it is removed before binding.
+    ///
+    /// # Errors
+    /// - [`ErrorKind::InvalidInput`] if `path` is 100 bytes or longer.
+    /// - [`ErrorKind::AlreadyExists`] if a non-socket file exists at `path`.
+    /// - Any OS error returned by [`UnixDatagram::bind`] or filesystem metadata checks.
     pub fn bind<P: AsRef<Path>>(path: P) -> io::Result<Self> {
         Ok(Self {
             inner: SharedState::bind(path.as_ref().to_path_buf())?,
@@ -197,24 +207,39 @@ impl UnixServer {
         &self.inner.path
     }
 
-    /// Prevent automatic removal of the socket file on drop.
+    /// Prevent automatic removal of the socket file when the last handle drops.
     pub fn persist(&self) {
         self.inner.unlink_on_drop.store(false, Ordering::Relaxed);
     }
 
-    /// Receive a single datagram into `buf`, returning the size and the sender address.
+    /// Receive a single datagram into `buf`, returning the byte count and sender address.
+    ///
+    /// Serialized via an internal mutex so concurrent callers do not race with each other
+    /// or with read-timeout changes.
+    ///
+    /// # Errors
+    /// Returns an I/O error on timeout (`WouldBlock`/`TimedOut`), poisoned lock, or OS failure.
     pub fn recv_from(&self, buf: &mut [u8]) -> io::Result<(usize, SocketAddr)> {
         self.inner.recv_from(buf)
     }
 
-    /// Send a datagram to the provided destination `path`.
+    /// Send a datagram containing `data` to the socket at `path`.
+    ///
+    /// Returns the number of bytes written.
+    ///
+    /// # Errors
+    /// Returns any I/O error from [`UnixDatagram::send_to`].
     pub fn send_to<P: AsRef<Path>>(&self, data: &[u8], path: P) -> io::Result<usize> {
         self.inner.sock.send_to(data, path.as_ref())
     }
 
-    /// Reply to `peer` only if it is a pathname address.
+    /// Reply to `peer` if and only if `peer` is bound to a filesystem pathname.
     ///
-    /// Returns `Ok(true)` if a reply was sent, `Ok(false)` if the peer is anonymous.
+    /// Unbound clients have an anonymous address and cannot receive replies.
+    /// Returns `Ok(true)` if the reply was sent, or `Ok(false)` if `peer` is anonymous.
+    ///
+    /// # Errors
+    /// Returns any I/O error from [`UnixDatagram::send_to`].
     pub fn reply_if_pathname(&self, data: &[u8], peer: &SocketAddr) -> io::Result<bool> {
         if let Some(path) = peer.as_pathname() {
             self.inner.sock.send_to(data, path)?;
@@ -224,34 +249,56 @@ impl UnixServer {
         }
     }
 
-    /// Alias for [`reply_if_pathname`](Self::reply_if_pathname).
+    /// Convenience alias for [`reply_if_pathname`](Self::reply_if_pathname).
+    ///
+    /// # Errors
+    /// Returns any I/O error from [`UnixDatagram::send_to`].
     pub fn reply(&self, data: &[u8], peer: &SocketAddr) -> io::Result<bool> {
         self.reply_if_pathname(data, peer)
     }
 
-    /// Set the socket read timeout. Passing `None` clears the timeout (blocking).
+    /// Set the socket read timeout. Passing `None` restores blocking reads.
+    ///
+    /// Acquires the internal receive lock so timeout updates never race with active receives.
+    ///
+    /// # Errors
+    /// Returns [`ErrorKind::InvalidInput`] if `dur` is `Some(Duration::ZERO)`, or any OS error.
     pub fn set_read_timeout(&self, dur: Option<Duration>) -> io::Result<()> {
         self.inner.set_read_timeout(dur)
     }
 
     /// Set the socket write timeout. Passing `None` clears the timeout.
+    ///
+    /// # Errors
+    /// Returns [`ErrorKind::InvalidInput`] if `dur` is `Some(Duration::ZERO)`, or any OS error.
     pub fn set_write_timeout(&self, dur: Option<Duration>) -> io::Result<()> {
         self.inner.sock.set_write_timeout(dur)
     }
 
     /// Move the underlying socket into or out of nonblocking mode.
+    ///
+    /// # Errors
+    /// Returns any OS error from [`UnixDatagram::set_nonblocking`].
     pub fn set_nonblocking(&self, nonblocking: bool) -> io::Result<()> {
         self.inner.sock.set_nonblocking(nonblocking)
     }
 
     /// Serialize `msg` with `postcard` and send it to `path`.
+    ///
+    /// # Errors
+    /// Returns [`crate::SockWrapError::Postcard`] on encoding failure or
+    /// [`crate::SockWrapError::Io`] on socket send failure.
     #[cfg(feature = "postcard")]
     pub fn send_postcard<T: Serialize, P: AsRef<Path>>(&self, msg: &T, path: P) -> Result<usize> {
         let bytes = crate::codec::postcard_codec::to_vec(msg)?;
         Ok(self.send_to(&bytes, path)?)
     }
 
-    /// Receive a datagram into `buf` and deserialize it with `postcard`.
+    /// Receive a datagram into `buf` and deserialize it as `T` using `postcard`.
+    ///
+    /// # Errors
+    /// Returns [`crate::SockWrapError::Io`] on receive failure or
+    /// [`crate::SockWrapError::Postcard`] on decoding failure.
     #[cfg(feature = "postcard")]
     pub fn recv_postcard<T: DeserializeOwned>(&self, buf: &mut [u8]) -> Result<(T, SocketAddr)> {
         let (n, peer) = self.recv_from(buf)?;
@@ -260,6 +307,11 @@ impl UnixServer {
     }
 
     /// Serialize `msg` with `postcard` and reply to `peer` if it has a pathname.
+    ///
+    /// Returns `Ok(true)` if sent, `Ok(false)` if `peer` is anonymous.
+    ///
+    /// # Errors
+    /// Returns [`crate::SockWrapError::Postcard`] or [`crate::SockWrapError::Io`].
     #[cfg(feature = "postcard")]
     pub fn reply_postcard<T: Serialize>(&self, msg: &T, peer: &SocketAddr) -> Result<bool> {
         let bytes = crate::codec::postcard_codec::to_vec(msg)?;
@@ -267,6 +319,10 @@ impl UnixServer {
     }
 
     /// Serialize `msg` with `rkyv` and send it to `path`.
+    ///
+    /// # Errors
+    /// Returns [`crate::SockWrapError::Rkyv`] on encoding failure or
+    /// [`crate::SockWrapError::Io`] on socket send failure.
     #[cfg(feature = "rkyv")]
     pub fn send_rkyv<T, P: AsRef<Path>>(&self, msg: &T, path: P) -> Result<usize>
     where
@@ -276,7 +332,11 @@ impl UnixServer {
         Ok(self.send_to(&bytes, path)?)
     }
 
-    /// Receive a datagram into `buf` and deserialize it with `rkyv`.
+    /// Receive a datagram into `buf`, validate it with `bytecheck`, and deserialize `T` using `rkyv`.
+    ///
+    /// # Errors
+    /// Returns [`crate::SockWrapError::Io`] on receive failure or
+    /// [`crate::SockWrapError::Rkyv`] on validation/deserialization failure.
     #[cfg(feature = "rkyv")]
     pub fn recv_rkyv<T>(&self, buf: &mut [u8]) -> Result<(T, SocketAddr)>
     where
@@ -290,6 +350,11 @@ impl UnixServer {
     }
 
     /// Serialize `msg` with `rkyv` and reply to `peer` if it has a pathname.
+    ///
+    /// Returns `Ok(true)` if sent, `Ok(false)` if `peer` is anonymous.
+    ///
+    /// # Errors
+    /// Returns [`crate::SockWrapError::Rkyv`] or [`crate::SockWrapError::Io`].
     #[cfg(feature = "rkyv")]
     pub fn reply_rkyv<T>(&self, msg: &T, peer: &SocketAddr) -> Result<bool>
     where
@@ -316,21 +381,39 @@ impl AsRawFd for UnixServer {
 // UNIX DATAGRAM BOUND CLIENT
 // ==============================================================================
 
-/// A client bound to its own filesystem pathname, enabling request/reply over UDS datagrams.
+/// A Unix Domain datagram client bound to its own filesystem pathname.
+///
+/// Because this client has a pathname, servers can address replies back to it via
+/// [`UnixServer::reply`]. Cloning is cheap (`Arc`-backed) and shares the same socket
+/// and receive lock.
+///
+/// # Lifecycle & Cleanup
+/// The client's socket file is unlinked automatically when the last handle drops,
+/// unless [`persist`](Self::persist) is called.
 #[derive(Debug, Clone)]
 pub struct UnixClientBound {
     inner: Arc<SharedState>,
 }
 
 impl UnixClientBound {
-    /// Bind the client socket to a specific filesystem path.
+    /// Bind the client socket to a specific filesystem `path`.
+    ///
+    /// Safely removes any stale Unix socket file at `path`; refuses to delete regular files.
+    ///
+    /// # Errors
+    /// - [`ErrorKind::InvalidInput`] if `path` is 100 bytes or longer.
+    /// - [`ErrorKind::AlreadyExists`] if a non-socket file exists at `path`.
+    /// - Any OS error from [`UnixDatagram::bind`].
     pub fn bind<P: AsRef<Path>>(path: P) -> io::Result<Self> {
         Ok(Self {
             inner: SharedState::bind(path.as_ref().to_path_buf())?,
         })
     }
 
-    /// Bind the client socket to a unique path in the system temp directory.
+    /// Bind the client socket to a unique temporary path created via [`unique_tmp_socket_path`].
+    ///
+    /// # Errors
+    /// Returns any error from [`bind`](Self::bind).
     pub fn bind_tmp(prefix: &str) -> io::Result<Self> {
         Self::bind(unique_tmp_socket_path(prefix))
     }
@@ -341,26 +424,41 @@ impl UnixClientBound {
         &self.inner.path
     }
 
-    /// Prevent automatic removal of the socket file on drop.
+    /// Prevent automatic removal of the socket file when the last handle drops.
     pub fn persist(&self) {
         self.inner.unlink_on_drop.store(false, Ordering::Relaxed);
     }
 
-    /// Send a datagram to the destination `path`.
+    /// Send a datagram containing `data` to `path`.
+    ///
+    /// # Errors
+    /// Returns any I/O error from [`UnixDatagram::send_to`].
     pub fn send_to<P: AsRef<Path>>(&self, data: &[u8], path: P) -> io::Result<usize> {
         self.inner.sock.send_to(data, path.as_ref())
     }
 
-    /// Receive a datagram and return the size and sender address.
+    /// Receive a single datagram into `buf`, returning byte count and sender address.
+    ///
+    /// # Errors
+    /// Returns an I/O error on timeout, poisoned lock, or OS failure.
     pub fn recv_from(&self, buf: &mut [u8]) -> io::Result<(usize, SocketAddr)> {
         self.inner.recv_from(buf)
     }
 
-    /// Send `req` to `server_path` and wait for a single reply up to `timeout`.
+    /// Send `req` to `server_path` and wait for a single reply within `timeout`.
     ///
-    /// Note: After a timeout, a late reply from the server may remain buffered in the
-    /// kernel and be read by a subsequent receive unless application-level correlation IDs
-    /// are used.
+    /// The entire send-then-receive sequence runs under the internal receive lock,
+    /// temporarily sets the socket read timeout to `timeout`, and restores the previously
+    /// configured base timeout afterward.
+    ///
+    /// # Stale Replies
+    /// If a request times out and the server still replies later, that late datagram remains
+    /// in the kernel receive queue and may be read by a subsequent call. Use application-level
+    /// correlation IDs if your protocol must recover from timeouts on the same client socket.
+    ///
+    /// # Errors
+    /// Returns an I/O error if sending fails, `timeout` is zero, the receive times out,
+    /// or the internal lock is poisoned.
     pub fn request_reply<P: AsRef<Path>>(
         &self,
         server_path: P,
@@ -372,29 +470,45 @@ impl UnixClientBound {
             .request_reply(server_path, req, reply_buf, timeout)
     }
 
-    /// Set the socket read timeout and store it as the "base" timeout for restoration.
+    /// Set the socket read timeout and record it as the base timeout restored after
+    /// [`request_reply`](Self::request_reply).
+    ///
+    /// # Errors
+    /// Returns [`ErrorKind::InvalidInput`] if `dur` is `Some(Duration::ZERO)`, or any OS error.
     pub fn set_read_timeout(&self, dur: Option<Duration>) -> io::Result<()> {
         self.inner.set_read_timeout(dur)
     }
 
     /// Set the socket write timeout.
+    ///
+    /// # Errors
+    /// Returns [`ErrorKind::InvalidInput`] if `dur` is `Some(Duration::ZERO)`, or any OS error.
     pub fn set_write_timeout(&self, dur: Option<Duration>) -> io::Result<()> {
         self.inner.sock.set_write_timeout(dur)
     }
 
     /// Move the underlying socket into or out of nonblocking mode.
+    ///
+    /// # Errors
+    /// Returns any OS error from [`UnixDatagram::set_nonblocking`].
     pub fn set_nonblocking(&self, nonblocking: bool) -> io::Result<()> {
         self.inner.sock.set_nonblocking(nonblocking)
     }
 
     /// Serialize `msg` with `postcard` and send it to `path`.
+    ///
+    /// # Errors
+    /// Returns [`crate::SockWrapError::Postcard`] or [`crate::SockWrapError::Io`].
     #[cfg(feature = "postcard")]
     pub fn send_postcard<T: Serialize, P: AsRef<Path>>(&self, msg: &T, path: P) -> Result<usize> {
         let bytes = crate::codec::postcard_codec::to_vec(msg)?;
         Ok(self.send_to(&bytes, path)?)
     }
 
-    /// Receive a datagram into `buf` and deserialize it with `postcard`.
+    /// Receive a datagram into `buf` and deserialize it as `T` using `postcard`.
+    ///
+    /// # Errors
+    /// Returns [`crate::SockWrapError::Io`] or [`crate::SockWrapError::Postcard`].
     #[cfg(feature = "postcard")]
     pub fn recv_postcard<T: DeserializeOwned>(&self, buf: &mut [u8]) -> Result<(T, SocketAddr)> {
         let (n, peer) = self.recv_from(buf)?;
@@ -402,7 +516,10 @@ impl UnixClientBound {
         Ok((msg, peer))
     }
 
-    /// Send a `postcard`-encoded request and decode the reply within `timeout`.
+    /// Send a `postcard`-encoded request to `server_path` and decode the reply within `timeout`.
+    ///
+    /// # Errors
+    /// Returns [`crate::SockWrapError::Postcard`] or [`crate::SockWrapError::Io`].
     #[cfg(feature = "postcard")]
     pub fn request_reply_postcard<Req, Resp, P>(
         &self,
@@ -423,6 +540,9 @@ impl UnixClientBound {
     }
 
     /// Serialize `msg` with `rkyv` and send it to `path`.
+    ///
+    /// # Errors
+    /// Returns [`crate::SockWrapError::Rkyv`] or [`crate::SockWrapError::Io`].
     #[cfg(feature = "rkyv")]
     pub fn send_rkyv<T, P: AsRef<Path>>(&self, msg: &T, path: P) -> Result<usize>
     where
@@ -432,7 +552,10 @@ impl UnixClientBound {
         Ok(self.send_to(&bytes, path)?)
     }
 
-    /// Receive a datagram into `buf` and deserialize it with `rkyv`.
+    /// Receive a datagram into `buf`, validate it, and deserialize `T` using `rkyv`.
+    ///
+    /// # Errors
+    /// Returns [`crate::SockWrapError::Io`] or [`crate::SockWrapError::Rkyv`].
     #[cfg(feature = "rkyv")]
     pub fn recv_rkyv<T>(&self, buf: &mut [u8]) -> Result<(T, SocketAddr)>
     where
@@ -445,7 +568,10 @@ impl UnixClientBound {
         Ok((msg, peer))
     }
 
-    /// Send an `rkyv`-encoded request and decode the reply within `timeout`.
+    /// Send an `rkyv`-encoded request to `server_path` and decode the reply within `timeout`.
+    ///
+    /// # Errors
+    /// Returns [`crate::SockWrapError::Rkyv`] or [`crate::SockWrapError::Io`].
     #[cfg(feature = "rkyv")]
     pub fn request_reply_rkyv<Req, Resp, P>(
         &self,
@@ -484,36 +610,54 @@ impl AsRawFd for UnixClientBound {
 // UNIX DATAGRAM UNBOUND CLIENT
 // ==============================================================================
 
-/// A send-only client using an unbound Unix datagram socket.
+/// A send-only client backed by an unbound (anonymous) Unix Domain datagram socket.
+///
+/// Unbound clients create no filesystem entry, require no cleanup, and cannot receive
+/// replies. This makes them ideal for fire-and-forget logging, metrics, and event dispatch.
 #[derive(Debug, Clone)]
 pub struct UnixClientUnbound {
     sock: Arc<UnixDatagram>,
 }
 
 impl UnixClientUnbound {
-    /// Create a new unbound datagram socket.
+    /// Create a new unbound Unix Domain datagram socket.
+    ///
+    /// # Errors
+    /// Returns any OS error from [`UnixDatagram::unbound`].
     pub fn new() -> io::Result<Self> {
         Ok(Self {
             sock: Arc::new(UnixDatagram::unbound()?),
         })
     }
 
-    /// Send a datagram to the destination `path`.
+    /// Send a datagram containing `data` to the socket at `path`.
+    ///
+    /// # Errors
+    /// Returns any I/O error from [`UnixDatagram::send_to`].
     pub fn send_to<P: AsRef<Path>>(&self, data: &[u8], path: P) -> io::Result<usize> {
         self.sock.send_to(data, path.as_ref())
     }
 
     /// Set the socket write timeout.
+    ///
+    /// # Errors
+    /// Returns [`ErrorKind::InvalidInput`] if `dur` is `Some(Duration::ZERO)`, or any OS error.
     pub fn set_write_timeout(&self, dur: Option<Duration>) -> io::Result<()> {
         self.sock.set_write_timeout(dur)
     }
 
     /// Move the underlying socket into or out of nonblocking mode.
+    ///
+    /// # Errors
+    /// Returns any OS error from [`UnixDatagram::set_nonblocking`].
     pub fn set_nonblocking(&self, nonblocking: bool) -> io::Result<()> {
         self.sock.set_nonblocking(nonblocking)
     }
 
     /// Serialize `msg` with `postcard` and send it to `path`.
+    ///
+    /// # Errors
+    /// Returns [`crate::SockWrapError::Postcard`] or [`crate::SockWrapError::Io`].
     #[cfg(feature = "postcard")]
     pub fn send_postcard<T: Serialize, P: AsRef<Path>>(&self, msg: &T, path: P) -> Result<usize> {
         let bytes = crate::codec::postcard_codec::to_vec(msg)?;
@@ -521,6 +665,9 @@ impl UnixClientUnbound {
     }
 
     /// Serialize `msg` with `rkyv` and send it to `path`.
+    ///
+    /// # Errors
+    /// Returns [`crate::SockWrapError::Rkyv`] or [`crate::SockWrapError::Io`].
     #[cfg(feature = "rkyv")]
     pub fn send_rkyv<T, P: AsRef<Path>>(&self, msg: &T, path: P) -> Result<usize>
     where

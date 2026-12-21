@@ -1,4 +1,8 @@
-//! UDP datagram socket wrappers with thread-safe receive serialization and request/reply.
+//! UDP datagram wrappers (IPv4 & IPv6) with serialized receives and timeout-safe request/reply.
+//!
+//! Both [`UdpServer`] and [`UdpClient`] wrap an [`Arc`]-shared [`UdpSocket`] with an internal
+//! receive mutex that serializes `recv_from` / `request_reply` calls and keeps the base read
+//! timeout consistent across temporary overrides.
 
 use std::io;
 use std::net::{SocketAddr, ToSocketAddrs, UdpSocket};
@@ -76,63 +80,95 @@ impl SharedUdpState {
     }
 }
 
-/// A UDP datagram server bound to an IPv4 or IPv6 socket address.
+/// A thread-safe UDP datagram server bound to an IPv4 or IPv6 address.
+///
+/// Cloning is cheap (`Arc`-backed) and shares the same underlying socket and receive lock.
 #[derive(Debug, Clone)]
 pub struct UdpServer {
     inner: Arc<SharedUdpState>,
 }
 
 impl UdpServer {
-    /// Bind a UDP server socket to `addr`.
+    /// Bind a UDP server socket to `addr` (e.g. `"127.0.0.1:9000"` or `"[::1]:0"`).
+    ///
+    /// # Errors
+    /// Returns any I/O error from [`UdpSocket::bind`].
     pub fn bind<A: ToSocketAddrs>(addr: A) -> io::Result<Self> {
         Ok(Self {
             inner: SharedUdpState::bind(addr)?,
         })
     }
 
-    /// Return the local socket address this server is bound to.
+    /// Return the local socket address this server is bound to (useful when binding port `0`).
+    ///
+    /// # Errors
+    /// Returns any OS error from [`UdpSocket::local_addr`].
     pub fn local_addr(&self) -> io::Result<SocketAddr> {
         self.inner.sock.local_addr()
     }
 
     /// Receive a single datagram into `buf`, returning byte count and sender address.
+    ///
+    /// # Errors
+    /// Returns an I/O error on timeout, poisoned lock, or OS failure.
     pub fn recv_from(&self, buf: &mut [u8]) -> io::Result<(usize, SocketAddr)> {
         self.inner.recv_from(buf)
     }
 
-    /// Send a datagram to `addr`.
+    /// Send a datagram containing `data` to `addr`.
+    ///
+    /// # Errors
+    /// Returns any I/O error from [`UdpSocket::send_to`].
     pub fn send_to<A: ToSocketAddrs>(&self, data: &[u8], addr: A) -> io::Result<usize> {
         self.inner.sock.send_to(data, addr)
     }
 
-    /// Reply to a specific peer address.
+    /// Reply directly to a peer address obtained from [`recv_from`](Self::recv_from).
+    ///
+    /// # Errors
+    /// Returns any I/O error from [`UdpSocket::send_to`].
     pub fn reply(&self, data: &[u8], peer: SocketAddr) -> io::Result<usize> {
         self.inner.sock.send_to(data, peer)
     }
 
-    /// Set the socket read timeout. Passing `None` clears the timeout.
+    /// Set the socket read timeout. Passing `None` restores blocking reads.
+    ///
+    /// # Errors
+    /// Returns `InvalidInput` if `dur` is `Some(Duration::ZERO)`, or any OS error.
     pub fn set_read_timeout(&self, dur: Option<Duration>) -> io::Result<()> {
         self.inner.set_read_timeout(dur)
     }
 
     /// Set the socket write timeout.
+    ///
+    /// # Errors
+    /// Returns `InvalidInput` if `dur` is `Some(Duration::ZERO)`, or any OS error.
     pub fn set_write_timeout(&self, dur: Option<Duration>) -> io::Result<()> {
         self.inner.sock.set_write_timeout(dur)
     }
 
     /// Move the underlying socket into or out of nonblocking mode.
+    ///
+    /// # Errors
+    /// Returns any OS error from [`UdpSocket::set_nonblocking`].
     pub fn set_nonblocking(&self, nonblocking: bool) -> io::Result<()> {
         self.inner.sock.set_nonblocking(nonblocking)
     }
 
     /// Serialize `msg` with `postcard` and send it to `addr`.
+    ///
+    /// # Errors
+    /// Returns [`crate::SockWrapError::Postcard`] or [`crate::SockWrapError::Io`].
     #[cfg(feature = "postcard")]
     pub fn send_postcard<T: Serialize, A: ToSocketAddrs>(&self, msg: &T, addr: A) -> Result<usize> {
         let bytes = crate::codec::postcard_codec::to_vec(msg)?;
         Ok(self.send_to(&bytes, addr)?)
     }
 
-    /// Receive a datagram into `buf` and deserialize it with `postcard`.
+    /// Receive a datagram into `buf` and deserialize it as `T` using `postcard`.
+    ///
+    /// # Errors
+    /// Returns [`crate::SockWrapError::Io`] or [`crate::SockWrapError::Postcard`].
     #[cfg(feature = "postcard")]
     pub fn recv_postcard<T: DeserializeOwned>(&self, buf: &mut [u8]) -> Result<(T, SocketAddr)> {
         let (n, peer) = self.recv_from(buf)?;
@@ -141,6 +177,9 @@ impl UdpServer {
     }
 
     /// Serialize `msg` with `postcard` and reply to `peer`.
+    ///
+    /// # Errors
+    /// Returns [`crate::SockWrapError::Postcard`] or [`crate::SockWrapError::Io`].
     #[cfg(feature = "postcard")]
     pub fn reply_postcard<T: Serialize>(&self, msg: &T, peer: SocketAddr) -> Result<usize> {
         let bytes = crate::codec::postcard_codec::to_vec(msg)?;
@@ -148,6 +187,9 @@ impl UdpServer {
     }
 
     /// Serialize `msg` with `rkyv` and send it to `addr`.
+    ///
+    /// # Errors
+    /// Returns [`crate::SockWrapError::Rkyv`] or [`crate::SockWrapError::Io`].
     #[cfg(feature = "rkyv")]
     pub fn send_rkyv<T, A: ToSocketAddrs>(&self, msg: &T, addr: A) -> Result<usize>
     where
@@ -157,7 +199,10 @@ impl UdpServer {
         Ok(self.send_to(&bytes, addr)?)
     }
 
-    /// Receive a datagram into `buf` and deserialize it with `rkyv`.
+    /// Receive a datagram into `buf`, validate it, and deserialize `T` using `rkyv`.
+    ///
+    /// # Errors
+    /// Returns [`crate::SockWrapError::Io`] or [`crate::SockWrapError::Rkyv`].
     #[cfg(feature = "rkyv")]
     pub fn recv_rkyv<T>(&self, buf: &mut [u8]) -> Result<(T, SocketAddr)>
     where
@@ -171,6 +216,9 @@ impl UdpServer {
     }
 
     /// Serialize `msg` with `rkyv` and reply to `peer`.
+    ///
+    /// # Errors
+    /// Returns [`crate::SockWrapError::Rkyv`] or [`crate::SockWrapError::Io`].
     #[cfg(feature = "rkyv")]
     pub fn reply_rkyv<T>(&self, msg: &T, peer: SocketAddr) -> Result<usize>
     where
@@ -193,46 +241,72 @@ impl AsRawFd for UdpServer {
     }
 }
 
-/// A UDP datagram client supporting serialized request/reply semantics.
+/// A thread-safe UDP datagram client supporting serialized request/reply semantics.
+///
+/// Cloning is cheap (`Arc`-backed) and shares the same underlying socket and receive lock.
 #[derive(Debug, Clone)]
 pub struct UdpClient {
     inner: Arc<SharedUdpState>,
 }
 
 impl UdpClient {
-    /// Bind a UDP client socket to `addr`.
+    /// Bind a UDP client socket to an explicit local `addr`.
+    ///
+    /// # Errors
+    /// Returns any I/O error from [`UdpSocket::bind`].
     pub fn bind<A: ToSocketAddrs>(addr: A) -> io::Result<Self> {
         Ok(Self {
             inner: SharedUdpState::bind(addr)?,
         })
     }
 
-    /// Bind an ephemeral IPv4 UDP client socket (`0.0.0.0:0`).
+    /// Bind an ephemeral IPv4 UDP client socket on `0.0.0.0:0`.
+    ///
+    /// # Errors
+    /// Returns any I/O error from [`UdpSocket::bind`].
     pub fn bind_ephemeral() -> io::Result<Self> {
         Self::bind("0.0.0.0:0")
     }
 
-    /// Bind an ephemeral IPv6 UDP client socket (`[::]:0`).
+    /// Bind an ephemeral IPv6 UDP client socket on `[::]:0`.
+    ///
+    /// # Errors
+    /// Returns any I/O error from [`UdpSocket::bind`].
     pub fn bind_ephemeral_v6() -> io::Result<Self> {
         Self::bind("[::]:0")
     }
 
     /// Return the local socket address this client is bound to.
+    ///
+    /// # Errors
+    /// Returns any OS error from [`UdpSocket::local_addr`].
     pub fn local_addr(&self) -> io::Result<SocketAddr> {
         self.inner.sock.local_addr()
     }
 
-    /// Send a datagram to `addr`.
+    /// Send a datagram containing `data` to `addr`.
+    ///
+    /// # Errors
+    /// Returns any I/O error from [`UdpSocket::send_to`].
     pub fn send_to<A: ToSocketAddrs>(&self, data: &[u8], addr: A) -> io::Result<usize> {
         self.inner.sock.send_to(data, addr)
     }
 
-    /// Receive a datagram into `buf`, returning byte count and sender address.
+    /// Receive a single datagram into `buf`, returning byte count and sender address.
+    ///
+    /// # Errors
+    /// Returns an I/O error on timeout, poisoned lock, or OS failure.
     pub fn recv_from(&self, buf: &mut [u8]) -> io::Result<(usize, SocketAddr)> {
         self.inner.recv_from(buf)
     }
 
-    /// Send `req` to `addr` and wait for a single reply up to `timeout`.
+    /// Send `req` to `addr` and wait for a single reply within `timeout`.
+    ///
+    /// Temporarily overrides the socket read timeout under the receive lock and restores
+    /// the previously configured base timeout afterward.
+    ///
+    /// # Errors
+    /// Returns an I/O error on send failure, zero timeout, receive timeout, or poisoned lock.
     pub fn request_reply<A: ToSocketAddrs>(
         &self,
         addr: A,
@@ -243,29 +317,45 @@ impl UdpClient {
         self.inner.request_reply(addr, req, reply_buf, timeout)
     }
 
-    /// Set the socket read timeout and store it as the "base" timeout for restoration.
+    /// Set the socket read timeout and record it as the base timeout restored after
+    /// [`request_reply`](Self::request_reply).
+    ///
+    /// # Errors
+    /// Returns `InvalidInput` if `dur` is `Some(Duration::ZERO)`, or any OS error.
     pub fn set_read_timeout(&self, dur: Option<Duration>) -> io::Result<()> {
         self.inner.set_read_timeout(dur)
     }
 
     /// Set the socket write timeout.
+    ///
+    /// # Errors
+    /// Returns `InvalidInput` if `dur` is `Some(Duration::ZERO)`, or any OS error.
     pub fn set_write_timeout(&self, dur: Option<Duration>) -> io::Result<()> {
         self.inner.sock.set_write_timeout(dur)
     }
 
     /// Move the underlying socket into or out of nonblocking mode.
+    ///
+    /// # Errors
+    /// Returns any OS error from [`UdpSocket::set_nonblocking`].
     pub fn set_nonblocking(&self, nonblocking: bool) -> io::Result<()> {
         self.inner.sock.set_nonblocking(nonblocking)
     }
 
     /// Serialize `msg` with `postcard` and send it to `addr`.
+    ///
+    /// # Errors
+    /// Returns [`crate::SockWrapError::Postcard`] or [`crate::SockWrapError::Io`].
     #[cfg(feature = "postcard")]
     pub fn send_postcard<T: Serialize, A: ToSocketAddrs>(&self, msg: &T, addr: A) -> Result<usize> {
         let bytes = crate::codec::postcard_codec::to_vec(msg)?;
         Ok(self.send_to(&bytes, addr)?)
     }
 
-    /// Receive a datagram into `buf` and deserialize it with `postcard`.
+    /// Receive a datagram into `buf` and deserialize it as `T` using `postcard`.
+    ///
+    /// # Errors
+    /// Returns [`crate::SockWrapError::Io`] or [`crate::SockWrapError::Postcard`].
     #[cfg(feature = "postcard")]
     pub fn recv_postcard<T: DeserializeOwned>(&self, buf: &mut [u8]) -> Result<(T, SocketAddr)> {
         let (n, peer) = self.recv_from(buf)?;
@@ -273,7 +363,10 @@ impl UdpClient {
         Ok((msg, peer))
     }
 
-    /// Send a `postcard`-encoded request and decode the reply within `timeout`.
+    /// Send a `postcard`-encoded request to `addr` and decode the reply within `timeout`.
+    ///
+    /// # Errors
+    /// Returns [`crate::SockWrapError::Postcard`] or [`crate::SockWrapError::Io`].
     #[cfg(feature = "postcard")]
     pub fn request_reply_postcard<Req, Resp, A>(
         &self,
@@ -294,6 +387,9 @@ impl UdpClient {
     }
 
     /// Serialize `msg` with `rkyv` and send it to `addr`.
+    ///
+    /// # Errors
+    /// Returns [`crate::SockWrapError::Rkyv`] or [`crate::SockWrapError::Io`].
     #[cfg(feature = "rkyv")]
     pub fn send_rkyv<T, A: ToSocketAddrs>(&self, msg: &T, addr: A) -> Result<usize>
     where
@@ -303,7 +399,10 @@ impl UdpClient {
         Ok(self.send_to(&bytes, addr)?)
     }
 
-    /// Receive a datagram into `buf` and deserialize it with `rkyv`.
+    /// Receive a datagram into `buf`, validate it, and deserialize `T` using `rkyv`.
+    ///
+    /// # Errors
+    /// Returns [`crate::SockWrapError::Io`] or [`crate::SockWrapError::Rkyv`].
     #[cfg(feature = "rkyv")]
     pub fn recv_rkyv<T>(&self, buf: &mut [u8]) -> Result<(T, SocketAddr)>
     where
@@ -316,7 +415,10 @@ impl UdpClient {
         Ok((msg, peer))
     }
 
-    /// Send an `rkyv`-encoded request and decode the reply within `timeout`.
+    /// Send an `rkyv`-encoded request to `addr` and decode the reply within `timeout`.
+    ///
+    /// # Errors
+    /// Returns [`crate::SockWrapError::Rkyv`] or [`crate::SockWrapError::Io`].
     #[cfg(feature = "rkyv")]
     pub fn request_reply_rkyv<Req, Resp, A>(
         &self,

@@ -1,8 +1,13 @@
-//! Optional serialization helpers for `postcard` and `rkyv`.
+//! Optional binary serialization helpers for `postcard` and `rkyv`.
 //!
-//! Enable via Cargo features:
-//! - `postcard`: compact `serde`-based binary encoding.
-//! - `rkyv`: zero-copy archive encoding and validated deserialization.
+//! Both codecs are strictly opt-in via Cargo features so that the core crate remains
+//! minimal when raw byte transport is all you need:
+//!
+//! - **`postcard`** (`--features postcard`): compact, `serde`-based binary encoding ideal
+//!   for small datagrams and framed RPC payloads.
+//! - **`rkyv`** (`--features rkyv`): high-performance archive format supporting both
+//!   validated deserialization (`rkyv_codec::from_bytes`) and zero-copy validated access
+//!   (`rkyv_codec::access`).
 
 #[cfg(feature = "postcard")]
 pub mod postcard_codec {
@@ -14,16 +19,41 @@ pub mod postcard_codec {
     use crate::error::Result;
 
     /// Serialize `value` into a newly allocated `Vec<u8>` using `postcard`.
+    ///
+    /// # Errors
+    /// Returns [`crate::SockWrapError::Postcard`] if serialization fails.
+    ///
+    /// # Examples
+    /// ```
+    /// use serde::{Deserialize, Serialize};
+    /// use sockwrap::codec::postcard_codec;
+    ///
+    /// #[derive(Debug, PartialEq, Serialize, Deserialize)]
+    /// struct Ping { seq: u32 }
+    ///
+    /// let bytes = postcard_codec::to_vec(&Ping { seq: 1 })?;
+    /// let decoded: Ping = postcard_codec::from_bytes(&bytes)?;
+    /// assert_eq!(decoded, Ping { seq: 1 });
+    /// # Ok::<(), sockwrap::SockWrapError>(())
+    /// ```
     pub fn to_vec<T: Serialize>(value: &T) -> Result<Vec<u8>> {
         Ok(postcard::to_stdvec(value)?)
     }
 
-    /// Serialize `value` into the provided `buf`, returning the written slice.
+    /// Serialize `value` directly into a caller-provided slice `buf`, avoiding heap allocation.
+    ///
+    /// Returns the subslice of `buf` containing the encoded bytes.
+    ///
+    /// # Errors
+    /// Returns [`crate::SockWrapError::Postcard`] if `buf` is too small or serialization fails.
     pub fn to_slice<'a, T: Serialize>(value: &T, buf: &'a mut [u8]) -> Result<&'a mut [u8]> {
         Ok(postcard::to_slice(value, buf)?)
     }
 
     /// Deserialize a value of type `T` from `bytes` using `postcard`.
+    ///
+    /// # Errors
+    /// Returns [`crate::SockWrapError::Postcard`] if `bytes` is malformed or truncated.
     pub fn from_bytes<T: DeserializeOwned>(bytes: &[u8]) -> Result<T> {
         Ok(postcard::from_bytes(bytes)?)
     }
@@ -31,7 +61,7 @@ pub mod postcard_codec {
 
 #[cfg(feature = "rkyv")]
 pub mod rkyv_codec {
-    //! `rkyv` encoding, decoding, and zero-copy access helpers.
+    //! `rkyv` encoding, validated deserialization, and zero-copy access helpers.
 
     use rkyv::api::high::{HighDeserializer, HighSerializer, HighValidator};
     use rkyv::bytecheck::CheckBytes;
@@ -42,10 +72,31 @@ pub mod rkyv_codec {
 
     use crate::error::{Result, SockWrapError};
 
-    /// Re-export of [`rkyv::util::AlignedVec`] for callers needing aligned receive buffers.
+    /// Re-export of [`rkyv::util::AlignedVec`] for callers that want aligned buffers
+    /// suitable for zero-copy [`access`].
     pub use rkyv::util::AlignedVec as RkyvAlignedVec;
 
     /// Serialize `value` into an aligned byte buffer using `rkyv`.
+    ///
+    /// # Errors
+    /// Returns [`crate::SockWrapError::Rkyv`] if serialization fails.
+    ///
+    /// # Examples
+    /// ```
+    /// use rkyv::{Archive, Deserialize, Serialize};
+    /// use sockwrap::codec::rkyv_codec;
+    ///
+    /// #[derive(Debug, PartialEq, Archive, Serialize, Deserialize)]
+    /// struct Ping { seq: u32 }
+    ///
+    /// let bytes = rkyv_codec::to_bytes(&Ping { seq: 7 })?;
+    /// let archived = rkyv_codec::access::<Ping>(&bytes)?;
+    /// assert_eq!(archived.seq.to_native(), 7);
+    ///
+    /// let decoded: Ping = rkyv_codec::from_bytes(&bytes)?;
+    /// assert_eq!(decoded, Ping { seq: 7 });
+    /// # Ok::<(), sockwrap::SockWrapError>(())
+    /// ```
     pub fn to_bytes<T>(value: &T) -> Result<AlignedVec>
     where
         T: for<'a> Serialize<HighSerializer<AlignedVec, ArenaHandle<'a>, RancorError>>,
@@ -53,10 +104,14 @@ pub mod rkyv_codec {
         rkyv::to_bytes::<RancorError>(value).map_err(|e| SockWrapError::Rkyv(e.to_string()))
     }
 
-    /// Deserialize `T` from `bytes` using `rkyv` with full bytecheck validation.
+    /// Validate and deserialize `T` from an arbitrary byte slice `bytes` using `rkyv`.
     ///
-    /// Copies `bytes` into an [`AlignedVec`] if needed so unaligned socket buffers
-    /// always succeed safely.
+    /// Because socket receive buffers (`[u8; N]` or `Vec<u8>`) are not guaranteed to meet
+    /// `Archived<T>`'s alignment requirements, this function copies `bytes` into a 16-byte
+    /// aligned [`AlignedVec`] before running full `bytecheck` validation and deserialization.
+    ///
+    /// # Errors
+    /// Returns [`crate::SockWrapError::Rkyv`] if validation or deserialization fails.
     pub fn from_bytes<T>(bytes: &[u8]) -> Result<T>
     where
         T: Archive,
@@ -71,8 +126,13 @@ pub mod rkyv_codec {
 
     /// Validate and borrow the archived representation of `T` directly from `bytes` (zero-copy).
     ///
-    /// Note: `bytes` must satisfy the alignment requirements of `Archived<T>`
-    /// (for example, backed by [`RkyvAlignedVec`]).
+    /// # Alignment Requirement
+    /// `bytes` must satisfy the alignment requirements of `Archived<T>` (for instance,
+    /// backed by [`RkyvAlignedVec`]). For unaligned buffers, prefer [`from_bytes`].
+    ///
+    /// # Errors
+    /// Returns [`crate::SockWrapError::Rkyv`] if `bytes` is misaligned or fails `bytecheck`
+    /// validation.
     pub fn access<T>(bytes: &[u8]) -> Result<&Archived<T>>
     where
         T: Archive,

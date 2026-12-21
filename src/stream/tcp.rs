@@ -1,4 +1,8 @@
-//! Framed TCP stream listener and connection wrappers.
+//! Framed TCP (`SOCK_STREAM`) listener and connection wrappers.
+//!
+//! [`TcpStreamListener`] accepts incoming IPv4/IPv6 TCP connections and wraps each in a
+//! length-prefixed [`TcpStreamConn`] supporting bounded frame I/O, serialized `request_reply`,
+//! and optional `postcard` / `rkyv` codecs.
 
 use std::io;
 use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
@@ -30,13 +34,18 @@ struct SharedTcpListener {
 }
 
 /// A TCP stream listener producing length-prefixed [`TcpStreamConn`] connections.
+///
+/// Cloning is cheap (`Arc`-backed) and shares the same underlying [`TcpListener`].
 #[derive(Debug, Clone)]
 pub struct TcpStreamListener {
     inner: Arc<SharedTcpListener>,
 }
 
 impl TcpStreamListener {
-    /// Bind a TCP listener to `addr`.
+    /// Bind a TCP listener to `addr` (e.g. `"127.0.0.1:8080"` or `"[::]:0"`).
+    ///
+    /// # Errors
+    /// Returns any I/O error from [`TcpListener::bind`].
     pub fn bind<A: ToSocketAddrs>(addr: A) -> io::Result<Self> {
         let listener = TcpListener::bind(addr)?;
         Ok(Self {
@@ -47,7 +56,7 @@ impl TcpStreamListener {
         })
     }
 
-    /// Configure the maximum frame size inherited by accepted connections.
+    /// Configure the maximum frame size (in bytes) inherited by accepted [`TcpStreamConn`]s.
     #[must_use]
     pub fn with_max_frame_size(self, max_bytes: usize) -> Self {
         self.inner
@@ -56,17 +65,26 @@ impl TcpStreamListener {
         self
     }
 
-    /// Return the local socket address this listener is bound to.
+    /// Return the local socket address this listener is bound to (useful when binding port `0`).
+    ///
+    /// # Errors
+    /// Returns any OS error from [`TcpListener::local_addr`].
     pub fn local_addr(&self) -> io::Result<SocketAddr> {
         self.inner.listener.local_addr()
     }
 
     /// Move the listener into or out of nonblocking mode.
+    ///
+    /// # Errors
+    /// Returns any OS error from [`TcpListener::set_nonblocking`].
     pub fn set_nonblocking(&self, nonblocking: bool) -> io::Result<()> {
         self.inner.listener.set_nonblocking(nonblocking)
     }
 
-    /// Accept a new incoming TCP connection.
+    /// Accept a new incoming TCP connection, returning a framed [`TcpStreamConn`] and peer address.
+    ///
+    /// # Errors
+    /// Returns any OS error from [`TcpListener::accept`].
     pub fn accept(&self) -> io::Result<(TcpStreamConn, SocketAddr)> {
         let (stream, addr) = self.inner.listener.accept()?;
         let max_frame_size = self.inner.max_frame_size.load(Ordering::Relaxed);
@@ -94,26 +112,38 @@ struct SharedTcpConn {
     max_frame_size: AtomicUsize,
 }
 
-/// A framed TCP connection supporting length-prefixed messages.
+/// A thread-safe, length-prefixed TCP connection.
+///
+/// Cloning is cheap (`Arc`-backed). Separate internal read and write locks allow full-duplex
+/// concurrent sends and receives without interleaving frame bytes, while [`request_reply`]
+/// acquires them in a fixed order to prevent deadlocks.
+///
+/// [`request_reply`]: Self::request_reply
 #[derive(Debug, Clone)]
 pub struct TcpStreamConn {
     inner: Arc<SharedTcpConn>,
 }
 
 impl TcpStreamConn {
-    /// Open a TCP connection to `addr`.
+    /// Open a TCP connection to `addr` using [`DEFAULT_MAX_FRAME_SIZE`].
+    ///
+    /// # Errors
+    /// Returns any I/O error from [`TcpStream::connect`].
     pub fn connect<A: ToSocketAddrs>(addr: A) -> io::Result<Self> {
         let stream = TcpStream::connect(addr)?;
         Ok(Self::from_std(stream, DEFAULT_MAX_FRAME_SIZE))
     }
 
     /// Open a TCP connection to `addr` with a connection timeout.
+    ///
+    /// # Errors
+    /// Returns any I/O error from [`TcpStream::connect_timeout`].
     pub fn connect_timeout(addr: &SocketAddr, timeout: Duration) -> io::Result<Self> {
         let stream = TcpStream::connect_timeout(addr, timeout)?;
         Ok(Self::from_std(stream, DEFAULT_MAX_FRAME_SIZE))
     }
 
-    /// Wrap an existing `std::net::TcpStream` with the given max frame size.
+    /// Wrap an existing [`TcpStream`] with an explicit maximum frame size in bytes.
     #[must_use]
     pub fn from_std(stream: TcpStream, max_frame_size: usize) -> Self {
         Self {
@@ -126,42 +156,55 @@ impl TcpStreamConn {
         }
     }
 
-    /// Configure the maximum frame size for this connection (builder style).
+    /// Configure the maximum frame size in bytes (builder style).
     #[must_use]
     pub fn with_max_frame_size(self, max_bytes: usize) -> Self {
         self.set_max_frame_size(max_bytes);
         self
     }
 
-    /// Update the maximum frame size for this connection.
+    /// Update the maximum frame size in bytes for subsequent sends and receives.
     pub fn set_max_frame_size(&self, max_bytes: usize) {
         self.inner
             .max_frame_size
             .store(max_bytes, Ordering::Relaxed);
     }
 
-    /// Return the configured maximum frame size in bytes.
+    /// Return the currently configured maximum frame size in bytes.
     #[must_use]
     pub fn max_frame_size(&self) -> usize {
         self.inner.max_frame_size.load(Ordering::Relaxed)
     }
 
     /// Return the local socket address of this connection.
+    ///
+    /// # Errors
+    /// Returns any OS error from [`TcpStream::local_addr`].
     pub fn local_addr(&self) -> io::Result<SocketAddr> {
         self.inner.stream.local_addr()
     }
 
     /// Return the remote peer socket address of this connection.
+    ///
+    /// # Errors
+    /// Returns any OS error from [`TcpStream::peer_addr`].
     pub fn peer_addr(&self) -> io::Result<SocketAddr> {
         self.inner.stream.peer_addr()
     }
 
-    /// Set the `TCP_NODELAY` option on the underlying socket.
+    /// Set the `TCP_NODELAY` option (disables Nagle's algorithm when `true`).
+    ///
+    /// # Errors
+    /// Returns any OS error from [`TcpStream::set_nodelay`].
     pub fn set_nodelay(&self, nodelay: bool) -> io::Result<()> {
         self.inner.stream.set_nodelay(nodelay)
     }
 
-    /// Send a single length-prefixed frame.
+    /// Send a single length-prefixed frame containing `payload`.
+    ///
+    /// # Errors
+    /// Returns [`SockWrapError::FrameTooLarge`], [`SockWrapError::LockPoisoned`],
+    /// or [`SockWrapError::Io`].
     pub fn send_frame(&self, payload: &[u8]) -> Result<()> {
         let _wguard = self
             .inner
@@ -172,7 +215,11 @@ impl TcpStreamConn {
         write_frame(&mut stream, payload, self.max_frame_size())
     }
 
-    /// Receive a single length-prefixed frame into a new `Vec<u8>`.
+    /// Receive a single length-prefixed frame into a newly allocated `Vec<u8>`.
+    ///
+    /// # Errors
+    /// Returns [`SockWrapError::FrameTooLarge`], [`SockWrapError::LockPoisoned`],
+    /// or [`SockWrapError::Io`] (including `UnexpectedEof` if the peer closed the connection).
     pub fn recv_frame(&self) -> Result<Vec<u8>> {
         let _rguard = self
             .inner
@@ -184,6 +231,12 @@ impl TcpStreamConn {
     }
 
     /// Receive a single length-prefixed frame into `buf`, reusing its allocation.
+    ///
+    /// Returns the number of payload bytes read.
+    ///
+    /// # Errors
+    /// Returns [`SockWrapError::FrameTooLarge`], [`SockWrapError::LockPoisoned`],
+    /// or [`SockWrapError::Io`].
     pub fn recv_frame_into(&self, buf: &mut Vec<u8>) -> Result<usize> {
         let _rguard = self
             .inner
@@ -194,7 +247,14 @@ impl TcpStreamConn {
         read_frame_into(&mut stream, buf, self.max_frame_size())
     }
 
-    /// Send a request frame and wait for a single reply frame within `timeout`.
+    /// Send `req` as a frame and wait for a single reply frame within `timeout`.
+    ///
+    /// Temporarily overrides the read timeout under the receive lock and restores the
+    /// previously configured base timeout afterward.
+    ///
+    /// # Errors
+    /// Returns [`SockWrapError::FrameTooLarge`], [`SockWrapError::LockPoisoned`],
+    /// or [`SockWrapError::Io`].
     pub fn request_reply(&self, req: &[u8], timeout: Duration) -> Result<Vec<u8>> {
         let base = self
             .inner
@@ -219,7 +279,11 @@ impl TcpStreamConn {
         result
     }
 
-    /// Set the read timeout and store it as the base timeout for restoration.
+    /// Set the read timeout and record it as the base timeout restored after
+    /// [`request_reply`](Self::request_reply).
+    ///
+    /// # Errors
+    /// Returns `InvalidInput` if `dur` is `Some(Duration::ZERO)`, or any OS error.
     pub fn set_read_timeout(&self, dur: Option<Duration>) -> io::Result<()> {
         let mut base = self
             .inner
@@ -232,28 +296,45 @@ impl TcpStreamConn {
     }
 
     /// Set the write timeout.
+    ///
+    /// # Errors
+    /// Returns `InvalidInput` if `dur` is `Some(Duration::ZERO)`, or any OS error.
     pub fn set_write_timeout(&self, dur: Option<Duration>) -> io::Result<()> {
         self.inner.stream.set_write_timeout(dur)
     }
 
     /// Move the underlying stream into or out of nonblocking mode.
+    ///
+    /// # Errors
+    /// Returns any OS error from [`TcpStream::set_nonblocking`].
     pub fn set_nonblocking(&self, nonblocking: bool) -> io::Result<()> {
         self.inner.stream.set_nonblocking(nonblocking)
     }
 
     /// Shut down the read, write, or both halves of this connection.
+    ///
+    /// # Errors
+    /// Returns any OS error from [`TcpStream::shutdown`].
     pub fn shutdown(&self, how: Shutdown) -> io::Result<()> {
         self.inner.stream.shutdown(how)
     }
 
-    /// Serialize `msg` with `postcard` and send it as a frame.
+    /// Serialize `msg` with `postcard` and send it as a length-prefixed frame.
+    ///
+    /// # Errors
+    /// Returns [`SockWrapError::Postcard`], [`SockWrapError::FrameTooLarge`],
+    /// [`SockWrapError::LockPoisoned`], or [`SockWrapError::Io`].
     #[cfg(feature = "postcard")]
     pub fn send_postcard<T: Serialize>(&self, msg: &T) -> Result<()> {
         let bytes = crate::codec::postcard_codec::to_vec(msg)?;
         self.send_frame(&bytes)
     }
 
-    /// Receive a frame and deserialize it with `postcard`.
+    /// Receive a length-prefixed frame and deserialize it as `T` using `postcard`.
+    ///
+    /// # Errors
+    /// Returns [`SockWrapError::FrameTooLarge`], [`SockWrapError::LockPoisoned`],
+    /// [`SockWrapError::Io`], or [`SockWrapError::Postcard`].
     #[cfg(feature = "postcard")]
     pub fn recv_postcard<T: DeserializeOwned>(&self) -> Result<T> {
         let bytes = self.recv_frame()?;
@@ -261,6 +342,10 @@ impl TcpStreamConn {
     }
 
     /// Send a `postcard`-encoded request frame and decode the reply frame within `timeout`.
+    ///
+    /// # Errors
+    /// Returns [`SockWrapError::Postcard`], [`SockWrapError::FrameTooLarge`],
+    /// [`SockWrapError::LockPoisoned`], or [`SockWrapError::Io`].
     #[cfg(feature = "postcard")]
     pub fn request_reply_postcard<Req, Resp>(&self, req: &Req, timeout: Duration) -> Result<Resp>
     where
@@ -272,7 +357,11 @@ impl TcpStreamConn {
         crate::codec::postcard_codec::from_bytes(&resp_bytes)
     }
 
-    /// Serialize `msg` with `rkyv` and send it as a frame.
+    /// Serialize `msg` with `rkyv` and send it as a length-prefixed frame.
+    ///
+    /// # Errors
+    /// Returns [`SockWrapError::Rkyv`], [`SockWrapError::FrameTooLarge`],
+    /// [`SockWrapError::LockPoisoned`], or [`SockWrapError::Io`].
     #[cfg(feature = "rkyv")]
     pub fn send_rkyv<T>(&self, msg: &T) -> Result<()>
     where
@@ -282,7 +371,11 @@ impl TcpStreamConn {
         self.send_frame(&bytes)
     }
 
-    /// Receive a frame and deserialize it with `rkyv`.
+    /// Receive a length-prefixed frame, validate it, and deserialize `T` using `rkyv`.
+    ///
+    /// # Errors
+    /// Returns [`SockWrapError::FrameTooLarge`], [`SockWrapError::LockPoisoned`],
+    /// [`SockWrapError::Io`], or [`SockWrapError::Rkyv`].
     #[cfg(feature = "rkyv")]
     pub fn recv_rkyv<T>(&self) -> Result<T>
     where
@@ -295,6 +388,10 @@ impl TcpStreamConn {
     }
 
     /// Send an `rkyv`-encoded request frame and decode the reply frame within `timeout`.
+    ///
+    /// # Errors
+    /// Returns [`SockWrapError::Rkyv`], [`SockWrapError::FrameTooLarge`],
+    /// [`SockWrapError::LockPoisoned`], or [`SockWrapError::Io`].
     #[cfg(feature = "rkyv")]
     pub fn request_reply_rkyv<Req, Resp>(&self, req: &Req, timeout: Duration) -> Result<Resp>
     where
