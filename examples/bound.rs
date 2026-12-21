@@ -1,4 +1,16 @@
-use sockwrap::{ClientBound, Server};
+//! Unix Domain datagram request/reply example with a bound client.
+//!
+//! Demonstrates:
+//! - Binding a [`Server`] to a unique temporary Unix domain socket path with RAII cleanup.
+//! - Running a background worker thread with a read timeout for graceful shutdown.
+//! - Creating a bound client via [`ClientBound::bind_tmp`] and calling [`ClientBound::request_reply`].
+//!
+//! Run with:
+//! ```bash
+//! cargo run --example bound
+//! ```
+
+use sockwrap::{ClientBound, Server, unique_tmp_socket_path};
 use std::sync::{
     Arc,
     atomic::{AtomicBool, Ordering},
@@ -8,16 +20,13 @@ use std::time::Duration;
 fn main() -> std::io::Result<()> {
     // 1) Server
     //
-    // Bind a Unix Domain Datagram server to a fixed pathname.
-    // A pathname-bound server is discoverable by clients and can receive datagrams from them.
-    let server = Server::bind("/tmp/app.sock")?;
-
-    // Persist the server socket file on disk.
-    //
-    // With `persist()`, the socket path will NOT be unlinked automatically when the last
-    // handle drops. This is useful for long-lived services where the path should remain stable.
-    // NOTE: If you want automatic cleanup, remove this call.
-    server.persist();
+    // Bind a Unix Domain Datagram server to a unique temp pathname so running this
+    // example never leaves stale files behind in `/tmp`.
+    // For a long-lived service at a fixed path, call `server.persist()` to keep the
+    // socket file on disk when the last handle drops.
+    let server_path = unique_tmp_socket_path("bound_srv");
+    let server = Server::bind(&server_path)?;
+    println!("Server path: {}", server.path().display());
 
     // Set a read timeout so the worker thread does not block forever in `recv_from()`.
     //

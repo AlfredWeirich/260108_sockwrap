@@ -98,11 +98,10 @@ pub(crate) fn socket_file_id(path: &Path) -> Option<(u64, u64)> {
 /// Prevents a delayed `Drop` of an older server from deleting a newer server's socket file.
 pub(crate) fn unlink_if_same_inode(path: &Path, expected_id: Option<(u64, u64)>) {
     if let Some((expected_dev, expected_ino)) = expected_id {
-        if let Ok(meta) = fs::symlink_metadata(path)
-            && meta.dev() == expected_dev
-            && meta.ino() == expected_ino
-        {
-            let _ = fs::remove_file(path);
+        if let Ok(meta) = fs::symlink_metadata(path) {
+            if meta.dev() == expected_dev && meta.ino() == expected_ino {
+                let _ = fs::remove_file(path);
+            }
         }
     } else {
         let _ = fs::remove_file(path);
@@ -373,6 +372,10 @@ impl UnixServer {
     /// Serialized via an internal mutex so concurrent callers do not race with each other
     /// or with read-timeout changes.
     ///
+    /// # Truncation
+    /// If an incoming datagram is larger than `buf.len()`, the OS silently truncates it to
+    /// `buf.len()` bytes and discards the remainder. Size `buf` for the largest expected message.
+    ///
     /// # Errors
     /// Returns an I/O error on timeout (`WouldBlock`/`TimedOut`), poisoned lock, or OS failure.
     pub fn recv_from(&self, buf: &mut [u8]) -> io::Result<(usize, SocketAddr)> {
@@ -620,6 +623,10 @@ impl UnixClientBound {
 
     /// Receive a single datagram into `buf`, returning byte count and sender address.
     ///
+    /// # Truncation
+    /// If an incoming datagram is larger than `buf.len()`, the OS silently truncates it to
+    /// `buf.len()` bytes and discards the remainder.
+    ///
     /// # Errors
     /// Returns an I/O error on timeout, poisoned lock, or OS failure.
     pub fn recv_from(&self, buf: &mut [u8]) -> io::Result<(usize, SocketAddr)> {
@@ -679,6 +686,11 @@ impl UnixClientBound {
     }
 
     /// Move the underlying socket into or out of nonblocking mode.
+    ///
+    /// # Note
+    /// When nonblocking mode (`O_NONBLOCK`) is enabled, socket read timeouts are ignored by the
+    /// OS and [`request_reply`](Self::request_reply) returns `WouldBlock` immediately rather than
+    /// waiting for `timeout`.
     ///
     /// # Errors
     /// Returns any OS error from [`UnixDatagram::set_nonblocking`].

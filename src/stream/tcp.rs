@@ -370,6 +370,10 @@ impl TcpStreamConn {
 
     /// Move the underlying stream into or out of nonblocking mode.
     ///
+    /// # Note
+    /// When nonblocking mode (`O_NONBLOCK`) is enabled, read timeouts are ignored by the OS and
+    /// [`request_reply`](Self::request_reply) returns `WouldBlock` immediately rather than waiting.
+    ///
     /// # Errors
     /// Returns any OS error from [`TcpStream::set_nonblocking`].
     pub fn set_nonblocking(&self, nonblocking: bool) -> io::Result<()> {

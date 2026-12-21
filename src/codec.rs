@@ -119,7 +119,7 @@ pub mod rkyv_codec {
             + Deserialize<T, HighDeserializer<RancorError>>,
     {
         let align = std::mem::align_of::<Archived<T>>();
-        if (bytes.as_ptr() as usize).is_multiple_of(align) {
+        if (bytes.as_ptr() as usize) % align == 0 {
             rkyv::from_bytes::<T, RancorError>(bytes)
                 .map_err(|e| SockWrapError::Rkyv(e.to_string()))
         } else {

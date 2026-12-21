@@ -1,3 +1,15 @@
+//! Fire-and-forget Unix Domain datagram example with an unbound (anonymous) client.
+//!
+//! Demonstrates:
+//! - Binding a [`Server`] at a unique temporary pathname with automatic RAII cleanup.
+//! - Sending one-way log messages from [`ClientUnbound`] without creating a client socket file.
+//! - Observing `server.reply(...)` returning `Ok(false)` for anonymous peers.
+//!
+//! Run with:
+//! ```bash
+//! cargo run --example unbound
+//! ```
+
 use std::sync::{
     Arc,
     atomic::{AtomicBool, Ordering},

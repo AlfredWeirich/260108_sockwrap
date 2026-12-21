@@ -850,6 +850,206 @@ mod tests {
         assert!(unix_addr.is_unnamed());
     }
 
+    #[test]
+    fn test_concurrent_framed_tcp_writes_do_not_interleave() {
+        let listener = TcpStreamListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let num_threads = 4usize;
+        let frames_per_thread = 25usize;
+        let total_frames = num_threads * frames_per_thread;
+
+        let server_thread = thread::spawn(move || {
+            let (conn, _) = listener.accept().unwrap();
+            let mut received = Vec::with_capacity(total_frames);
+            for _ in 0..total_frames {
+                received.push(conn.recv_frame().unwrap());
+            }
+            received
+        });
+
+        let client = TcpStreamConn::connect(addr).unwrap();
+        let mut senders = Vec::with_capacity(num_threads);
+        for tid in 0..num_threads {
+            let c = client.clone();
+            senders.push(thread::spawn(move || {
+                for seq in 0..frames_per_thread {
+                    let payload = format!("t{tid}:seq{seq}:{}", "x".repeat(64));
+                    c.send_frame(payload.as_bytes()).unwrap();
+                }
+            }));
+        }
+
+        for s in senders {
+            s.join().unwrap();
+        }
+
+        let frames = server_thread.join().unwrap();
+        assert_eq!(frames.len(), total_frames);
+        for frame in &frames {
+            let text = std::str::from_utf8(frame).expect("frame corrupted/interleaved");
+            assert!(text.starts_with('t') && text.ends_with(&"x".repeat(64)));
+        }
+    }
+
+    #[test]
+    fn test_udp_ipv6_ephemeral_roundtrip() {
+        let Ok(server) = UdpServer::bind("[::1]:0") else {
+            // Skip cleanly on hosts without IPv6 loopback enabled.
+            return;
+        };
+        let srv_addr = server.local_addr().unwrap();
+        let client = UdpClient::bind_ephemeral_v6().unwrap();
+
+        let s = server.clone();
+        let t = thread::spawn(move || {
+            let mut buf = [0u8; 64];
+            let (n, peer) = s.recv_from(&mut buf).unwrap();
+            s.reply(&buf[..n], peer).unwrap();
+        });
+
+        let mut reply = [0u8; 64];
+        let (n, _) = client
+            .request_reply(srv_addr, b"udp-v6", &mut reply, Duration::from_secs(1))
+            .unwrap();
+        assert_eq!(&reply[..n], b"udp-v6");
+        t.join().unwrap();
+    }
+
+    #[cfg(feature = "postcard")]
+    #[test]
+    fn test_udp_postcard_request_reply() {
+        #[derive(Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+        struct Req {
+            val: i32,
+        }
+        #[derive(Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+        struct Resp {
+            doubled: i32,
+        }
+
+        let server = UdpServer::bind("127.0.0.1:0").unwrap();
+        let srv_addr = server.local_addr().unwrap();
+        let client = UdpClient::bind_ephemeral().unwrap();
+
+        let s = server.clone();
+        let t = thread::spawn(move || {
+            let mut buf = [0u8; 128];
+            let (req, peer): (Req, _) = s.recv_postcard(&mut buf).unwrap();
+            s.reply_postcard(&Resp { doubled: req.val * 2 }, peer)
+                .unwrap();
+        });
+
+        let mut reply_buf = [0u8; 128];
+        let (resp, _): (Resp, _) = client
+            .request_reply_postcard(srv_addr, &Req { val: 21 }, &mut reply_buf, Duration::from_secs(1))
+            .unwrap();
+        assert_eq!(resp, Resp { doubled: 42 });
+        t.join().unwrap();
+    }
+
+    #[cfg(feature = "postcard")]
+    #[test]
+    fn test_unix_stream_postcard_request_reply() {
+        #[derive(Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+        struct Packet {
+            name: String,
+        }
+
+        let path = unique_tmp_socket_path("uds_stream_pc");
+        let listener = UnixStreamListener::bind(&path).unwrap();
+
+        let t = thread::spawn(move || {
+            let (conn, _) = listener.accept().unwrap();
+            let req: Packet = conn.recv_postcard().unwrap();
+            conn.send_postcard(&Packet {
+                name: format!("ack:{}", req.name),
+            })
+            .unwrap();
+        });
+
+        let client = UnixStreamConn::connect(&path).unwrap();
+        let resp: Packet = client
+            .request_reply_postcard(&Packet { name: "ok".into() }, Duration::from_secs(1))
+            .unwrap();
+        assert_eq!(resp, Packet { name: "ack:ok".into() });
+        t.join().unwrap();
+    }
+
+    #[cfg(feature = "rkyv")]
+    #[test]
+    fn test_unix_datagram_rkyv_request_reply() {
+        #[derive(Debug, PartialEq, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
+        struct Echo {
+            n: u32,
+            msg: String,
+        }
+
+        let srv_path = unique_tmp_socket_path("uds_dgram_rkyv");
+        let server = Server::bind(&srv_path).unwrap();
+        let client = ClientBound::bind_tmp("uds_dgram_rkyv_c").unwrap();
+
+        let s = server.clone();
+        let t = thread::spawn(move || {
+            let mut buf = [0u8; 256];
+            let (req, peer): (Echo, _) = s.recv_rkyv(&mut buf).unwrap();
+            s.reply_rkyv(
+                &Echo {
+                    n: req.n + 1,
+                    msg: req.msg,
+                },
+                &peer,
+            )
+            .unwrap();
+        });
+
+        let mut reply_buf = [0u8; 256];
+        let (resp, _): (Echo, _) = client
+            .request_reply_rkyv(
+                &srv_path,
+                &Echo {
+                    n: 10,
+                    msg: "rkyv-uds".into(),
+                },
+                &mut reply_buf,
+                Duration::from_secs(1),
+            )
+            .unwrap();
+        assert_eq!(
+            resp,
+            Echo {
+                n: 11,
+                msg: "rkyv-uds".into()
+            }
+        );
+        t.join().unwrap();
+    }
+
+    #[cfg(feature = "rkyv")]
+    #[test]
+    fn test_unix_stream_rkyv_request_reply() {
+        #[derive(Debug, PartialEq, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
+        struct Echo {
+            n: u32,
+        }
+
+        let path = unique_tmp_socket_path("uds_stream_rkyv");
+        let listener = UnixStreamListener::bind(&path).unwrap();
+
+        let t = thread::spawn(move || {
+            let (conn, _) = listener.accept().unwrap();
+            let req: Echo = conn.recv_rkyv().unwrap();
+            conn.send_rkyv(&Echo { n: req.n * 3 }).unwrap();
+        });
+
+        let client = UnixStreamConn::connect(&path).unwrap();
+        let resp: Echo = client
+            .request_reply_rkyv(&Echo { n: 9 }, Duration::from_secs(1))
+            .unwrap();
+        assert_eq!(resp, Echo { n: 27 });
+        t.join().unwrap();
+    }
+
     #[cfg(feature = "postcard")]
     #[test]
     fn test_postcard_codec_roundtrip() {

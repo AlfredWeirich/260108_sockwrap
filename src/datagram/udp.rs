@@ -194,6 +194,10 @@ impl UdpServer {
 
     /// Receive a single datagram into `buf`, returning byte count and sender address.
     ///
+    /// # Truncation
+    /// If an incoming datagram is larger than `buf.len()`, the OS silently truncates it to
+    /// `buf.len()` bytes and discards the remainder.
+    ///
     /// # Errors
     /// Returns an I/O error on timeout, poisoned lock, or OS failure.
     pub fn recv_from(&self, buf: &mut [u8]) -> io::Result<(usize, SocketAddr)> {
@@ -395,6 +399,10 @@ impl UdpClient {
 
     /// Receive a single datagram into `buf`, returning byte count and sender address.
     ///
+    /// # Truncation
+    /// If an incoming datagram is larger than `buf.len()`, the OS silently truncates it to
+    /// `buf.len()` bytes and discards the remainder.
+    ///
     /// # Errors
     /// Returns an I/O error on timeout, poisoned lock, or OS failure.
     pub fn recv_from(&self, buf: &mut [u8]) -> io::Result<(usize, SocketAddr)> {
@@ -446,6 +454,10 @@ impl UdpClient {
     }
 
     /// Move the underlying socket into or out of nonblocking mode.
+    ///
+    /// # Note
+    /// When nonblocking mode (`O_NONBLOCK`) is enabled, read timeouts are ignored by the OS and
+    /// [`request_reply`](Self::request_reply) returns `WouldBlock` immediately rather than waiting.
     ///
     /// # Errors
     /// Returns any OS error from [`UdpSocket::set_nonblocking`].

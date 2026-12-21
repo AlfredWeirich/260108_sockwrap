@@ -7,9 +7,15 @@ cargo check --all-targets --features postcard
 cargo check --all-targets --features rkyv
 cargo check --all-targets --all-features
 
-echo "==> Running clippy..."
+echo "==> Running clippy across all feature combinations..."
 cargo clippy --all-targets --no-default-features -- -D warnings
+cargo clippy --all-targets --features postcard -- -D warnings
+cargo clippy --all-targets --features rkyv -- -D warnings
 cargo clippy --all-targets --all-features -- -D warnings
+
+echo "==> Checking rustdoc (no warnings / no broken links)..."
+RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --no-default-features
+RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --all-features
 
 echo "==> Running tests (no default features)..."
 cargo test --no-default-features
@@ -23,4 +29,4 @@ cargo test --features rkyv
 echo "==> Running tests (all features)..."
 cargo test --all-features
 
-echo "==> All checks and tests passed!"
+echo "==> All checks, docs, and tests passed!"
