@@ -250,6 +250,22 @@ impl UdpServer {
         Ok(self.send_to(&bytes, addr)?)
     }
 
+    /// Serialize `msg` into caller-provided `buf` with `postcard` (zero heap allocation)
+    /// and send it to `addr`.
+    ///
+    /// # Errors
+    /// Returns [`crate::SockWrapError::Postcard`] or [`crate::SockWrapError::Io`].
+    #[cfg(feature = "postcard")]
+    pub fn send_postcard_with_buf<T: Serialize, A: ToSocketAddrs>(
+        &self,
+        msg: &T,
+        buf: &mut [u8],
+        addr: A,
+    ) -> Result<usize> {
+        let encoded = crate::codec::postcard_codec::to_slice(msg, buf)?;
+        Ok(self.send_to(encoded, addr)?)
+    }
+
     /// Receive a datagram into `buf` and deserialize it as `T` using `postcard`.
     ///
     /// # Errors
@@ -445,6 +461,22 @@ impl UdpClient {
     pub fn send_postcard<T: Serialize, A: ToSocketAddrs>(&self, msg: &T, addr: A) -> Result<usize> {
         let bytes = crate::codec::postcard_codec::to_vec(msg)?;
         Ok(self.send_to(&bytes, addr)?)
+    }
+
+    /// Serialize `msg` into caller-provided `buf` with `postcard` (zero heap allocation)
+    /// and send it to `addr`.
+    ///
+    /// # Errors
+    /// Returns [`crate::SockWrapError::Postcard`] or [`crate::SockWrapError::Io`].
+    #[cfg(feature = "postcard")]
+    pub fn send_postcard_with_buf<T: Serialize, A: ToSocketAddrs>(
+        &self,
+        msg: &T,
+        buf: &mut [u8],
+        addr: A,
+    ) -> Result<usize> {
+        let encoded = crate::codec::postcard_codec::to_slice(msg, buf)?;
+        Ok(self.send_to(encoded, addr)?)
     }
 
     /// Receive a datagram into `buf` and deserialize it as `T` using `postcard`.

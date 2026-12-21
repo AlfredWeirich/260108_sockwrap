@@ -284,6 +284,25 @@ impl TcpStreamConn {
     /// Returns [`SockWrapError::StreamCorrupted`], [`SockWrapError::FrameTooLarge`],
     /// [`SockWrapError::LockPoisoned`], or [`SockWrapError::Io`].
     pub fn request_reply(&self, req: &[u8], timeout: Duration) -> Result<Vec<u8>> {
+        let mut buf = Vec::new();
+        self.request_reply_into(req, &mut buf, timeout)?;
+        Ok(buf)
+    }
+
+    /// Send `req` as a frame and read a single reply frame into `reply_buf` within `timeout`,
+    /// reusing `reply_buf`'s allocation.
+    ///
+    /// Returns the number of payload bytes read.
+    ///
+    /// # Errors
+    /// Returns [`SockWrapError::StreamCorrupted`], [`SockWrapError::FrameTooLarge`],
+    /// [`SockWrapError::LockPoisoned`], or [`SockWrapError::Io`].
+    pub fn request_reply_into(
+        &self,
+        req: &[u8],
+        reply_buf: &mut Vec<u8>,
+        timeout: Duration,
+    ) -> Result<usize> {
         let mut state = self
             .inner
             .recv_state
@@ -311,9 +330,8 @@ impl TcpStreamConn {
         }
 
         let mut stream = &self.inner.stream;
-        let mut buf = Vec::new();
-        let result = match read_frame_into_checked(&mut stream, &mut buf, self.max_frame_size()) {
-            Ok(_) => Ok(buf),
+        let result = match read_frame_into_checked(&mut stream, reply_buf, self.max_frame_size()) {
+            Ok(n) => Ok(n),
             Err((err, corrupted)) => {
                 if corrupted {
                     state.corrupted = true;
@@ -377,6 +395,18 @@ impl TcpStreamConn {
         self.send_frame(&bytes)
     }
 
+    /// Serialize `msg` into caller-provided `buf` with `postcard` (zero heap allocation)
+    /// and send it as a length-prefixed frame.
+    ///
+    /// # Errors
+    /// Returns [`SockWrapError::Postcard`], [`SockWrapError::FrameTooLarge`],
+    /// [`SockWrapError::LockPoisoned`], or [`SockWrapError::Io`].
+    #[cfg(feature = "postcard")]
+    pub fn send_postcard_with_buf<T: Serialize>(&self, msg: &T, buf: &mut [u8]) -> Result<()> {
+        let encoded = crate::codec::postcard_codec::to_slice(msg, buf)?;
+        self.send_frame(encoded)
+    }
+
     /// Receive a length-prefixed frame and deserialize it as `T` using `postcard`.
     ///
     /// # Errors
@@ -416,6 +446,55 @@ impl TcpStreamConn {
     {
         let bytes = crate::codec::rkyv_codec::to_bytes(msg)?;
         self.send_frame(&bytes)
+    }
+
+    /// Receive a length-prefixed frame directly into a 16-byte aligned buffer (`AlignedVec`).
+    ///
+    /// Reusing `buf` across calls avoids heap allocations and enables zero-copy `rkyv` access.
+    ///
+    /// # Errors
+    /// Returns [`SockWrapError::StreamCorrupted`], [`SockWrapError::FrameTooLarge`],
+    /// [`SockWrapError::LockPoisoned`], or [`SockWrapError::Io`].
+    #[cfg(feature = "rkyv")]
+    pub fn recv_frame_aligned(&self, buf: &mut AlignedVec) -> Result<usize> {
+        let mut state = self
+            .inner
+            .recv_state
+            .lock()
+            .map_err(|_| SockWrapError::LockPoisoned)?;
+        if state.corrupted {
+            return Err(SockWrapError::StreamCorrupted);
+        }
+        let mut stream = &self.inner.stream;
+        match crate::stream::framing::read_frame_into_aligned_checked(
+            &mut stream,
+            buf,
+            self.max_frame_size(),
+        ) {
+            Ok(n) => Ok(n),
+            Err((err, corrupted)) => {
+                if corrupted {
+                    state.corrupted = true;
+                }
+                Err(err)
+            }
+        }
+    }
+
+    /// Receive a length-prefixed frame into `buf`, validate it with `bytecheck`, and borrow
+    /// the archived representation `&Archived<T>` directly without copying or deserializing.
+    ///
+    /// # Errors
+    /// Returns [`SockWrapError::StreamCorrupted`], [`SockWrapError::FrameTooLarge`],
+    /// [`SockWrapError::LockPoisoned`], [`SockWrapError::Io`], or [`SockWrapError::Rkyv`].
+    #[cfg(feature = "rkyv")]
+    pub fn recv_rkyv_borrowed<'a, T>(&self, buf: &'a mut AlignedVec) -> Result<&'a Archived<T>>
+    where
+        T: Archive,
+        Archived<T>: for<'b> CheckBytes<HighValidator<'b, RancorError>>,
+    {
+        let n = self.recv_frame_aligned(buf)?;
+        crate::codec::rkyv_codec::access::<T>(&buf[..n])
     }
 
     /// Receive a length-prefixed frame, validate it, and deserialize `T` using `rkyv`.

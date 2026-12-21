@@ -86,6 +86,16 @@ pub mod datagram;
 pub mod error;
 pub mod stream;
 
+/// Unix domain socket peer address (`std::os::unix::net::SocketAddr`).
+pub type UnixSocketAddr = std::os::unix::net::SocketAddr;
+
+/// IPv4/IPv6 socket address (`std::net::SocketAddr`), used by UDP and TCP wrappers.
+pub type IpSocketAddr = std::net::SocketAddr;
+
+/// Backwards-compatible re-export of [`UnixSocketAddr`].
+///
+/// Prefer [`UnixSocketAddr`] or [`IpSocketAddr`] in new code to avoid ambiguity
+/// between Unix domain and IP socket addresses.
 pub use std::os::unix::net::SocketAddr;
 
 pub use datagram::udp::{UdpClient, UdpServer};
@@ -697,6 +707,147 @@ mod tests {
         assert_eq!(empty.len(), 4);
         let decoded = stream::framing::read_frame(&mut Cursor::new(&empty), 64).unwrap();
         assert!(decoded.is_empty());
+    }
+
+    #[test]
+    fn test_stream_request_reply_into_reuses_buffer() {
+        let listener = TcpStreamListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let t = thread::spawn(move || {
+            let (conn, _) = listener.accept().unwrap();
+            for _ in 0..2 {
+                let req = conn.recv_frame().unwrap();
+                conn.send_frame(&req).unwrap();
+            }
+        });
+
+        let client = TcpStreamConn::connect(addr).unwrap();
+        let mut reply_buf = Vec::with_capacity(64);
+        let initial_cap = reply_buf.capacity();
+
+        let n1 = client
+            .request_reply_into(b"first", &mut reply_buf, Duration::from_secs(1))
+            .unwrap();
+        assert_eq!(&reply_buf[..n1], b"first");
+
+        let n2 = client
+            .request_reply_into(b"second-message", &mut reply_buf, Duration::from_secs(1))
+            .unwrap();
+        assert_eq!(&reply_buf[..n2], b"second-message");
+        assert_eq!(reply_buf.capacity(), initial_cap);
+        t.join().unwrap();
+    }
+
+    #[test]
+    fn test_unix_socket_set_mode() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dgram_path = unique_tmp_socket_path("mode_dgram");
+        let server = Server::bind(&dgram_path).unwrap();
+        server.set_mode(0o600).unwrap();
+        let mode = fs::symlink_metadata(&dgram_path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+
+        let stream_path = unique_tmp_socket_path("mode_stream");
+        let listener = UnixStreamListener::bind(&stream_path).unwrap();
+        listener.set_mode(0o600).unwrap();
+        let mode = fs::symlink_metadata(&stream_path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+    }
+
+    #[cfg(feature = "postcard")]
+    #[test]
+    fn test_postcard_with_buf_socket_roundtrip() {
+        #[derive(Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+        struct Item {
+            id: u32,
+            label: String,
+        }
+
+        let listener = TcpStreamListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let t = thread::spawn(move || {
+            let (conn, _) = listener.accept().unwrap();
+            let item: Item = conn.recv_postcard().unwrap();
+            let mut scratch = [0u8; 128];
+            conn.send_postcard_with_buf(&item, &mut scratch).unwrap();
+        });
+
+        let client = TcpStreamConn::connect(addr).unwrap();
+        let mut scratch = [0u8; 128];
+        let sent = Item {
+            id: 7,
+            label: "zero-alloc-send".into(),
+        };
+        client.send_postcard_with_buf(&sent, &mut scratch).unwrap();
+        let got: Item = client.recv_postcard().unwrap();
+        assert_eq!(got, sent);
+        t.join().unwrap();
+    }
+
+    #[cfg(feature = "rkyv")]
+    #[test]
+    fn test_rkyv_zero_copy_stream_borrowed_and_unaligned() {
+        #[derive(Debug, PartialEq, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
+        struct Telemetry {
+            seq: u64,
+            tag: String,
+        }
+
+        // 1) Zero-copy borrowed receive over framed TCP reusing AlignedVec.
+        let listener = TcpStreamListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let t = thread::spawn(move || {
+            let (conn, _) = listener.accept().unwrap();
+            for seq in 1..=2u64 {
+                conn.send_rkyv(&Telemetry {
+                    seq,
+                    tag: format!("pkt-{seq}"),
+                })
+                .unwrap();
+            }
+        });
+
+        let client = TcpStreamConn::connect(addr).unwrap();
+        let mut aligned_buf = codec::rkyv_codec::RkyvAlignedVec::new();
+        for expected in 1..=2u64 {
+            let archived = client
+                .recv_rkyv_borrowed::<Telemetry>(&mut aligned_buf)
+                .unwrap();
+            assert_eq!(archived.seq.to_native(), expected);
+            assert_eq!(archived.tag.as_str(), format!("pkt-{expected}"));
+        }
+        t.join().unwrap();
+
+        // 2) Unaligned slice fallback in rkyv_codec::from_bytes.
+        let sample = Telemetry {
+            seq: 123,
+            tag: "unaligned".into(),
+        };
+        let encoded = codec::rkyv_codec::to_bytes(&sample).unwrap();
+        let mut shifted = Vec::with_capacity(encoded.len() + 1);
+        shifted.push(0xFF);
+        shifted.extend_from_slice(&encoded);
+        let decoded: Telemetry = codec::rkyv_codec::from_bytes(&shifted[1..]).unwrap();
+        assert_eq!(decoded, sample);
+    }
+
+    #[test]
+    fn test_address_type_aliases() {
+        let server = UdpServer::bind("127.0.0.1:0").unwrap();
+        let ip_addr: IpSocketAddr = server.local_addr().unwrap();
+        assert!(ip_addr.is_ipv4());
+
+        let path = unique_tmp_socket_path("addr_alias");
+        let unix_srv = Server::bind(&path).unwrap();
+        let client = ClientUnbound::new().unwrap();
+        client.send_to(b"x", &path).unwrap();
+        let mut buf = [0u8; 4];
+        let (_n, unix_addr): (usize, UnixSocketAddr) = unix_srv.recv_from(&mut buf).unwrap();
+        assert!(unix_addr.is_unnamed());
     }
 
     #[cfg(feature = "postcard")]

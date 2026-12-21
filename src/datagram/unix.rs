@@ -12,7 +12,7 @@ use std::fs;
 use std::io::{self, ErrorKind};
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd, RawFd};
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::{FileTypeExt, MetadataExt};
+use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
 use std::os::unix::net::{SocketAddr, UnixDatagram, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -38,11 +38,19 @@ use crate::error::Result;
 /// Monotonic per-process counter used to generate unique client socket paths.
 static UNIQUE_COUNTER: AtomicU64 = AtomicU64::new(0);
 
-/// Conservative maximum socket-path length in bytes.
+/// Maximum usable Unix domain socket path length in bytes (excluding the trailing NUL).
 ///
-/// Many Unix platforms cap `sockaddr_un.sun_path` at ~104–108 bytes.
-/// Enforcing a 100-byte limit fails fast with a clear `InvalidInput` error.
-pub(crate) const MAX_SOCK_PATH_LEN: usize = 100;
+/// - Linux (`sun_path` = 108 bytes): 107 bytes
+/// - macOS / BSD (`sun_path` = 104 bytes): 103 bytes
+#[cfg(target_os = "linux")]
+pub(crate) const MAX_SOCK_PATH_LEN: usize = 107;
+
+/// Maximum usable Unix domain socket path length in bytes (excluding the trailing NUL).
+///
+/// - Linux (`sun_path` = 108 bytes): 107 bytes
+/// - macOS / BSD (`sun_path` = 104 bytes): 103 bytes
+#[cfg(not(target_os = "linux"))]
+pub(crate) const MAX_SOCK_PATH_LEN: usize = 103;
 
 /// Generate a unique socket path under [`std::env::temp_dir`].
 ///
@@ -107,10 +115,10 @@ pub(crate) fn unlink_if_same_inode(path: &Path, expected_id: Option<(u64, u64)>)
 /// - Probes existing socket files to ensure no live process is bound (`AddrInUse`).
 /// - Only removes the socket file when the OS confirms `ConnectionRefused` (stale/orphaned).
 pub(crate) fn prepare_unix_socket_path(path: &Path, kind: UnixSocketKind) -> io::Result<()> {
-    if path.as_os_str().as_bytes().len() >= MAX_SOCK_PATH_LEN {
+    if path.as_os_str().as_bytes().len() > MAX_SOCK_PATH_LEN {
         return Err(io::Error::new(
             ErrorKind::InvalidInput,
-            "Socket path too long",
+            format!("Socket path exceeds maximum length of {MAX_SOCK_PATH_LEN} bytes"),
         ));
     }
 
@@ -352,6 +360,14 @@ impl UnixServer {
         self.inner.unlink_on_drop.store(false, Ordering::Relaxed);
     }
 
+    /// Set Unix permission bits on the bound socket file (e.g. `0o600` for owner-only access).
+    ///
+    /// # Errors
+    /// Returns any OS error from [`fs::set_permissions`].
+    pub fn set_mode(&self, mode: u32) -> io::Result<()> {
+        fs::set_permissions(&self.inner.path, fs::Permissions::from_mode(mode))
+    }
+
     /// Receive a single datagram into `buf`, returning the byte count and sender address.
     ///
     /// Serialized via an internal mutex so concurrent callers do not race with each other
@@ -432,6 +448,23 @@ impl UnixServer {
     pub fn send_postcard<T: Serialize, P: AsRef<Path>>(&self, msg: &T, path: P) -> Result<usize> {
         let bytes = crate::codec::postcard_codec::to_vec(msg)?;
         Ok(self.send_to(&bytes, path)?)
+    }
+
+    /// Serialize `msg` into caller-provided `buf` with `postcard` (zero heap allocation)
+    /// and send it to `path`.
+    ///
+    /// # Errors
+    /// Returns [`crate::SockWrapError::Postcard`] if `buf` is too small or encoding fails,
+    /// or [`crate::SockWrapError::Io`] on socket send failure.
+    #[cfg(feature = "postcard")]
+    pub fn send_postcard_with_buf<T: Serialize, P: AsRef<Path>>(
+        &self,
+        msg: &T,
+        buf: &mut [u8],
+        path: P,
+    ) -> Result<usize> {
+        let encoded = crate::codec::postcard_codec::to_slice(msg, buf)?;
+        Ok(self.send_to(encoded, path)?)
     }
 
     /// Receive a datagram into `buf` and deserialize it as `T` using `postcard`.
@@ -569,6 +602,14 @@ impl UnixClientBound {
         self.inner.unlink_on_drop.store(false, Ordering::Relaxed);
     }
 
+    /// Set Unix permission bits on the bound socket file (e.g. `0o600` for owner-only access).
+    ///
+    /// # Errors
+    /// Returns any OS error from [`fs::set_permissions`].
+    pub fn set_mode(&self, mode: u32) -> io::Result<()> {
+        fs::set_permissions(&self.inner.path, fs::Permissions::from_mode(mode))
+    }
+
     /// Send a datagram containing `data` to `path`.
     ///
     /// # Errors
@@ -653,6 +694,22 @@ impl UnixClientBound {
     pub fn send_postcard<T: Serialize, P: AsRef<Path>>(&self, msg: &T, path: P) -> Result<usize> {
         let bytes = crate::codec::postcard_codec::to_vec(msg)?;
         Ok(self.send_to(&bytes, path)?)
+    }
+
+    /// Serialize `msg` into caller-provided `buf` with `postcard` (zero heap allocation)
+    /// and send it to `path`.
+    ///
+    /// # Errors
+    /// Returns [`crate::SockWrapError::Postcard`] or [`crate::SockWrapError::Io`].
+    #[cfg(feature = "postcard")]
+    pub fn send_postcard_with_buf<T: Serialize, P: AsRef<Path>>(
+        &self,
+        msg: &T,
+        buf: &mut [u8],
+        path: P,
+    ) -> Result<usize> {
+        let encoded = crate::codec::postcard_codec::to_slice(msg, buf)?;
+        Ok(self.send_to(encoded, path)?)
     }
 
     /// Receive a datagram into `buf` and deserialize it as `T` using `postcard`.
@@ -812,6 +869,22 @@ impl UnixClientUnbound {
     pub fn send_postcard<T: Serialize, P: AsRef<Path>>(&self, msg: &T, path: P) -> Result<usize> {
         let bytes = crate::codec::postcard_codec::to_vec(msg)?;
         Ok(self.send_to(&bytes, path)?)
+    }
+
+    /// Serialize `msg` into caller-provided `buf` with `postcard` (zero heap allocation)
+    /// and send it to `path`.
+    ///
+    /// # Errors
+    /// Returns [`crate::SockWrapError::Postcard`] or [`crate::SockWrapError::Io`].
+    #[cfg(feature = "postcard")]
+    pub fn send_postcard_with_buf<T: Serialize, P: AsRef<Path>>(
+        &self,
+        msg: &T,
+        buf: &mut [u8],
+        path: P,
+    ) -> Result<usize> {
+        let encoded = crate::codec::postcard_codec::to_slice(msg, buf)?;
+        Ok(self.send_to(encoded, path)?)
     }
 
     /// Serialize `msg` with `rkyv` and send it to `path`.

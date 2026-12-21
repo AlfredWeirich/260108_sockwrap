@@ -106,8 +106,8 @@ pub mod rkyv_codec {
 
     /// Validate and deserialize `T` from an arbitrary byte slice `bytes` using `rkyv`.
     ///
-    /// Because socket receive buffers (`[u8; N]` or `Vec<u8>`) are not guaranteed to meet
-    /// `Archived<T>`'s alignment requirements, this function copies `bytes` into a 16-byte
+    /// If `bytes` already satisfies the alignment of `Archived<T>`, deserialization runs
+    /// directly without copying or allocating. Otherwise, `bytes` is copied into a 16-byte
     /// aligned [`AlignedVec`] before running full `bytecheck` validation and deserialization.
     ///
     /// # Errors
@@ -118,10 +118,16 @@ pub mod rkyv_codec {
         Archived<T>: for<'a> CheckBytes<HighValidator<'a, RancorError>>
             + Deserialize<T, HighDeserializer<RancorError>>,
     {
-        let mut aligned = AlignedVec::<16>::with_capacity(bytes.len());
-        aligned.extend_from_slice(bytes);
-        rkyv::from_bytes::<T, RancorError>(&aligned)
-            .map_err(|e| SockWrapError::Rkyv(e.to_string()))
+        let align = std::mem::align_of::<Archived<T>>();
+        if (bytes.as_ptr() as usize).is_multiple_of(align) {
+            rkyv::from_bytes::<T, RancorError>(bytes)
+                .map_err(|e| SockWrapError::Rkyv(e.to_string()))
+        } else {
+            let mut aligned = AlignedVec::<16>::with_capacity(bytes.len());
+            aligned.extend_from_slice(bytes);
+            rkyv::from_bytes::<T, RancorError>(&aligned)
+                .map_err(|e| SockWrapError::Rkyv(e.to_string()))
+        }
     }
 
     /// Validate and borrow the archived representation of `T` directly from `bytes` (zero-copy).

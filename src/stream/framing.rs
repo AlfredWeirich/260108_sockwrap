@@ -156,3 +156,53 @@ pub fn read_frame<R: Read>(reader: &mut R, max_frame_size: usize) -> Result<Vec<
     read_frame_into(reader, &mut buf, max_frame_size)?;
     Ok(buf)
 }
+
+/// Internal helper that reads a length-prefixed frame directly into a 16-byte aligned
+/// [`rkyv::util::AlignedVec`] for zero-copy `rkyv` access, reporting stream corruption.
+#[cfg(feature = "rkyv")]
+pub(crate) fn read_frame_into_aligned_checked<R: Read>(
+    reader: &mut R,
+    buf: &mut rkyv::util::AlignedVec,
+    max_frame_size: usize,
+) -> std::result::Result<usize, (SockWrapError, bool)> {
+    let mut len_buf = [0u8; 4];
+
+    loop {
+        match reader.read(&mut len_buf[..1]) {
+            Ok(0) => {
+                return Err((
+                    SockWrapError::Io(io::Error::new(
+                        ErrorKind::UnexpectedEof,
+                        "peer closed connection before frame header",
+                    )),
+                    false,
+                ));
+            }
+            Ok(_) => break,
+            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+            Err(e) => return Err((SockWrapError::Io(e), false)),
+        }
+    }
+
+    if let Err(e) = reader.read_exact(&mut len_buf[1..]) {
+        return Err((SockWrapError::Io(e), true));
+    }
+
+    let len = u32::from_be_bytes(len_buf) as usize;
+    if len > max_frame_size {
+        return Err((
+            SockWrapError::FrameTooLarge {
+                len,
+                max: max_frame_size,
+            },
+            true,
+        ));
+    }
+
+    buf.resize(len, 0);
+    if let Err(e) = reader.read_exact(buf.as_mut_slice()) {
+        return Err((SockWrapError::Io(e), true));
+    }
+
+    Ok(len)
+}
