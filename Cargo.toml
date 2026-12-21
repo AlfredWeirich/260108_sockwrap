@@ -1,0 +1,9 @@
+[package]
+name = "sockwrap"
+version = "0.1.0"
+edition = "2024"
+description = "A zero-dependency wrapper for Unix Domain datagram sockets with RAII cleanup and thread-safe request/reply support."
+keywords = ["unix-socket", "datagram", "uds", "ipc", "networking"]
+categories = ["network-programming", "os::unix-apis"]
+
+[dependencies]
