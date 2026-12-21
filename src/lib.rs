@@ -313,6 +313,392 @@ mod tests {
         t.join().unwrap();
     }
 
+    #[test]
+    fn test_stream_idle_timeout_is_recoverable() {
+        let listener = TcpStreamListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let t = thread::spawn(move || {
+            let (conn, _) = listener.accept().unwrap();
+            // Sleep longer than the client's first read timeout, then send a valid frame.
+            thread::sleep(Duration::from_millis(80));
+            conn.send_frame(b"delayed-ok").unwrap();
+        });
+
+        let client = TcpStreamConn::connect(addr).unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_millis(25)))
+            .unwrap();
+
+        // Idle timeout before any header byte arrives must NOT corrupt the stream.
+        let err = client.recv_frame().unwrap_err();
+        assert!(
+            matches!(
+                err,
+                SockWrapError::Io(ref io_err)
+                    if io_err.kind() == std::io::ErrorKind::WouldBlock
+                        || io_err.kind() == std::io::ErrorKind::TimedOut
+            ),
+            "expected idle timeout, got {err:?}"
+        );
+        assert!(
+            !client.is_corrupted(),
+            "idle timeout must not mark stream corrupted"
+        );
+
+        // Next read with sufficient timeout should receive the frame cleanly.
+        client
+            .set_read_timeout(Some(Duration::from_secs(1)))
+            .unwrap();
+        let msg = client.recv_frame().unwrap();
+        assert_eq!(msg, b"delayed-ok");
+        t.join().unwrap();
+    }
+
+    #[test]
+    fn test_stream_frame_too_large_corrupts_connection() {
+        let listener = TcpStreamListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let t = thread::spawn(move || {
+            let (conn, _) = listener.accept().unwrap();
+            conn.send_frame(&[0xAB; 32]).unwrap();
+        });
+
+        let client = TcpStreamConn::connect(addr).unwrap().with_max_frame_size(8);
+        let err = client.recv_frame().unwrap_err();
+        assert!(matches!(
+            err,
+            SockWrapError::FrameTooLarge { len: 32, max: 8 }
+        ));
+        assert!(client.is_corrupted());
+
+        // Subsequent reads and request_reply must fail fast with StreamCorrupted.
+        assert!(matches!(
+            client.recv_frame(),
+            Err(SockWrapError::StreamCorrupted)
+        ));
+        assert!(matches!(
+            client.request_reply(b"hi", Duration::from_millis(50)),
+            Err(SockWrapError::StreamCorrupted)
+        ));
+        t.join().unwrap();
+    }
+
+    #[test]
+    fn test_stream_mid_frame_timeout_corrupts_connection() {
+        use std::io::Write;
+        use std::net::TcpListener;
+
+        let raw_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = raw_listener.local_addr().unwrap();
+
+        let t = thread::spawn(move || {
+            let (mut raw_stream, _) = raw_listener.accept().unwrap();
+            // Write only 2 bytes of the 4-byte length prefix and pause so the client times out mid-header.
+            raw_stream.write_all(&[0x00, 0x00]).unwrap();
+            raw_stream.flush().unwrap();
+            thread::sleep(Duration::from_millis(120));
+        });
+
+        let client = TcpStreamConn::connect(addr).unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_millis(30)))
+            .unwrap();
+
+        let err = client.recv_frame().unwrap_err();
+        assert!(
+            matches!(
+                err,
+                SockWrapError::Io(ref io_err)
+                    if io_err.kind() == std::io::ErrorKind::WouldBlock
+                        || io_err.kind() == std::io::ErrorKind::TimedOut
+            ),
+            "expected mid-frame timeout, got {err:?}"
+        );
+        assert!(
+            client.is_corrupted(),
+            "mid-frame timeout must mark stream corrupted"
+        );
+        assert!(matches!(
+            client.recv_frame(),
+            Err(SockWrapError::StreamCorrupted)
+        ));
+        t.join().unwrap();
+    }
+
+    #[test]
+    fn test_unix_datagram_bind_rejects_active_socket() {
+        let path = unique_tmp_socket_path("active_dgram");
+        let server = Server::bind(&path).unwrap();
+
+        let err = Server::bind(&path).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::AddrInUse);
+
+        // Original server must still be intact and reachable.
+        let client = ClientUnbound::new().unwrap();
+        client.send_to(b"still-alive", &path).unwrap();
+        let mut buf = [0u8; 32];
+        let (n, _) = server.recv_from(&mut buf).unwrap();
+        assert_eq!(&buf[..n], b"still-alive");
+    }
+
+    #[test]
+    fn test_unix_stream_bind_rejects_active_socket() {
+        let path = unique_tmp_socket_path("active_stream");
+        let _listener = UnixStreamListener::bind(&path).unwrap();
+
+        let err = UnixStreamListener::bind(&path).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::AddrInUse);
+    }
+
+    #[test]
+    fn test_unix_stream_stale_socket_removal_and_cleanup() {
+        let path = unique_tmp_socket_path("stale_stream");
+        {
+            let stale = UnixStreamListener::bind(&path).unwrap();
+            stale.persist();
+        }
+        assert!(path.exists());
+        {
+            let _fresh = UnixStreamListener::bind(&path).unwrap();
+            assert!(path.exists());
+        }
+        assert!(
+            !path.exists(),
+            "UnixStreamListener socket should be unlinked on drop"
+        );
+    }
+
+    #[test]
+    fn test_drop_does_not_unlink_replaced_socket_inode() {
+        let path = unique_tmp_socket_path("inode_guard");
+        let server1 = Server::bind(&path).unwrap();
+
+        // Simulate external replacement of the socket file at the same path (new inode).
+        fs::remove_file(&path).unwrap();
+        let server2 = Server::bind(&path).unwrap();
+
+        // Dropping server1 must NOT delete server2's socket file.
+        drop(server1);
+        assert!(
+            path.exists(),
+            "server1 drop must not unlink server2's socket inode"
+        );
+
+        let client = ClientUnbound::new().unwrap();
+        client.send_to(b"to-srv2", &path).unwrap();
+        let mut buf = [0u8; 16];
+        let (n, _) = server2.recv_from(&mut buf).unwrap();
+        assert_eq!(&buf[..n], b"to-srv2");
+
+        // Dropping server2 must now clean up its own socket file.
+        drop(server2);
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn test_request_reply_zero_timeout_does_not_send_tcp() {
+        let listener = TcpStreamListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let client = TcpStreamConn::connect(addr).unwrap();
+        let (server_conn, _) = listener.accept().unwrap();
+        server_conn
+            .set_read_timeout(Some(Duration::from_millis(50)))
+            .unwrap();
+
+        let err = client.request_reply(b"should-not-send", Duration::ZERO).unwrap_err();
+        assert!(matches!(
+            err,
+            SockWrapError::Io(ref io_err) if io_err.kind() == std::io::ErrorKind::InvalidInput
+        ));
+
+        // Server must receive nothing because timeout validation happened before write_frame.
+        let srv_err = server_conn.recv_frame().unwrap_err();
+        assert!(matches!(
+            srv_err,
+            SockWrapError::Io(ref io_err)
+                if io_err.kind() == std::io::ErrorKind::WouldBlock
+                    || io_err.kind() == std::io::ErrorKind::TimedOut
+        ));
+    }
+
+    #[test]
+    fn test_request_reply_zero_timeout_does_not_send_udp() {
+        let server = UdpServer::bind("127.0.0.1:0").unwrap();
+        server
+            .set_read_timeout(Some(Duration::from_millis(50)))
+            .unwrap();
+        let srv_addr = server.local_addr().unwrap();
+
+        let client = UdpClient::bind_ephemeral().unwrap();
+        let mut buf = [0u8; 32];
+        let err = client
+            .request_reply(srv_addr, b"should-not-send", &mut buf, Duration::ZERO)
+            .unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+
+        let srv_err = server.recv_from(&mut buf).unwrap_err();
+        assert!(
+            srv_err.kind() == std::io::ErrorKind::WouldBlock
+                || srv_err.kind() == std::io::ErrorKind::TimedOut
+        );
+    }
+
+    #[test]
+    fn test_request_reply_zero_timeout_does_not_send_unix() {
+        let path = unique_tmp_socket_path("zero_to_unix");
+        let server = Server::bind(&path).unwrap();
+        server
+            .set_read_timeout(Some(Duration::from_millis(50)))
+            .unwrap();
+
+        let client = ClientBound::bind_tmp("zero_to_cli").unwrap();
+        let mut buf = [0u8; 32];
+        let err = client
+            .request_reply(&path, b"should-not-send", &mut buf, Duration::ZERO)
+            .unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+
+        let srv_err = server.recv_from(&mut buf).unwrap_err();
+        assert!(
+            srv_err.kind() == std::io::ErrorKind::WouldBlock
+                || srv_err.kind() == std::io::ErrorKind::TimedOut
+        );
+    }
+
+    #[test]
+    fn test_udp_request_reply_ignores_stray_peer_and_drains_stale() {
+        let server = UdpServer::bind("127.0.0.1:0").unwrap();
+        let srv_addr = server.local_addr().unwrap();
+        let client = UdpClient::bind("127.0.0.1:0").unwrap();
+        let cli_addr = client.local_addr().unwrap();
+        let intruder = UdpClient::bind("127.0.0.1:0").unwrap();
+
+        // 1) Queue a stale datagram before request_reply starts.
+        intruder.send_to(b"stale-before", cli_addr).unwrap();
+        thread::sleep(Duration::from_millis(10));
+
+        // 2) Server waits for request, intruder injects a spoofed packet mid-flight, then server replies.
+        let s = server.clone();
+        let intr = intruder.clone();
+        let t = thread::spawn(move || {
+            let mut buf = [0u8; 64];
+            let (_n, peer) = s.recv_from(&mut buf).unwrap();
+            intr.send_to(b"spoofed-midflight", peer).unwrap();
+            thread::sleep(Duration::from_millis(15));
+            s.reply(b"real-udp-reply", peer).unwrap();
+        });
+
+        let mut reply = [0u8; 64];
+        let (n, peer) = client
+            .request_reply(srv_addr, b"ping", &mut reply, Duration::from_secs(1))
+            .unwrap();
+        assert_eq!(peer, srv_addr);
+        assert_eq!(&reply[..n], b"real-udp-reply");
+        t.join().unwrap();
+    }
+
+    #[test]
+    fn test_unix_request_reply_ignores_stray_peer_and_drains_stale() {
+        let srv_path = unique_tmp_socket_path("unix_peer_srv");
+        let server = Server::bind(&srv_path).unwrap();
+        let client = ClientBound::bind_tmp("unix_peer_cli").unwrap();
+        let intruder = ClientBound::bind_tmp("unix_peer_intr").unwrap();
+
+        // 1) Queue a stale datagram before request_reply starts.
+        intruder.send_to(b"stale-before", client.path()).unwrap();
+        thread::sleep(Duration::from_millis(10));
+
+        // 2) Server receives request, intruder injects spoofed packet mid-flight, then server replies.
+        let s = server.clone();
+        let intr = intruder.clone();
+        let cli_path = client.path().to_path_buf();
+        let t = thread::spawn(move || {
+            let mut buf = [0u8; 64];
+            let (_n, peer) = s.recv_from(&mut buf).unwrap();
+            intr.send_to(b"spoofed-midflight", &cli_path).unwrap();
+            thread::sleep(Duration::from_millis(15));
+            s.reply(b"real-unix-reply", &peer).unwrap();
+        });
+
+        let mut reply = [0u8; 64];
+        let (n, _peer) = client
+            .request_reply(&srv_path, b"ping", &mut reply, Duration::from_secs(1))
+            .unwrap();
+        assert_eq!(&reply[..n], b"real-unix-reply");
+        t.join().unwrap();
+    }
+
+    #[test]
+    fn test_write_frame_coalesces_vectored_and_handles_partial_writes() {
+        use std::io::{self, IoSlice, Write};
+
+        struct RecordingWriter {
+            buf: Vec<u8>,
+            max_per_call: usize,
+            vectored_calls: usize,
+        }
+
+        impl Write for RecordingWriter {
+            fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+                let take = data.len().min(self.max_per_call);
+                self.buf.extend_from_slice(&data[..take]);
+                Ok(take)
+            }
+
+            fn write_vectored(&mut self, bufs: &[IoSlice<'_>]) -> io::Result<usize> {
+                self.vectored_calls += 1;
+                let mut remaining = self.max_per_call;
+                let mut total = 0;
+                for slice in bufs {
+                    if remaining == 0 {
+                        break;
+                    }
+                    let take = slice.len().min(remaining);
+                    self.buf.extend_from_slice(&slice[..take]);
+                    remaining -= take;
+                    total += take;
+                }
+                Ok(total)
+            }
+
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        // 1) Normal path: header + payload written in ONE single write_vectored call.
+        let mut full = RecordingWriter {
+            buf: Vec::new(),
+            max_per_call: usize::MAX,
+            vectored_calls: 0,
+        };
+        stream::framing::write_frame(&mut full, b"vectored-payload", 64).unwrap();
+        assert_eq!(full.vectored_calls, 1);
+        let decoded = stream::framing::read_frame(&mut Cursor::new(&full.buf), 64).unwrap();
+        assert_eq!(decoded, b"vectored-payload");
+
+        // 2) Short-write path: only 2 bytes accepted per syscall must still produce an intact frame.
+        let mut partial = RecordingWriter {
+            buf: Vec::new(),
+            max_per_call: 2,
+            vectored_calls: 0,
+        };
+        stream::framing::write_frame(&mut partial, b"short-write-test", 64).unwrap();
+        assert!(partial.vectored_calls >= 2);
+        let decoded = stream::framing::read_frame(&mut Cursor::new(&partial.buf), 64).unwrap();
+        assert_eq!(decoded, b"short-write-test");
+
+        // 3) Empty payload frame roundtrip.
+        let mut empty = Vec::new();
+        stream::framing::write_frame(&mut empty, b"", 64).unwrap();
+        assert_eq!(empty.len(), 4);
+        let decoded = stream::framing::read_frame(&mut Cursor::new(&empty), 64).unwrap();
+        assert!(decoded.is_empty());
+    }
+
     #[cfg(feature = "postcard")]
     #[test]
     fn test_postcard_codec_roundtrip() {

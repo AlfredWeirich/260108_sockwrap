@@ -8,7 +8,7 @@
 //! All functions enforce a configurable `max_frame_size` upper bound to protect against
 //! accidental or malicious oversized allocations.
 
-use std::io::{Read, Write};
+use std::io::{self, ErrorKind, IoSlice, Read, Write};
 
 use crate::error::{Result, SockWrapError};
 
@@ -16,11 +16,15 @@ use crate::error::{Result, SockWrapError};
 pub const DEFAULT_MAX_FRAME_SIZE: usize = 4 * 1024 * 1024;
 
 /// Write a single length-prefixed frame (`u32` big-endian length followed by `payload`)
-/// and flush `writer`.
+/// using vectored I/O (`write_vectored`) and flush `writer`.
+///
+/// Using [`Write::write_vectored`] coalesces the 4-byte length prefix and payload into a
+/// single syscall (`writev`) whenever supported by `writer`, avoiding extra syscalls and
+/// TCP Nagle / delayed-ACK stalls.
 ///
 /// # Errors
 /// - [`SockWrapError::FrameTooLarge`] if `payload.len()` exceeds `max_frame_size` or `u32::MAX`.
-/// - [`SockWrapError::Io`] if writing or flushing fails.
+/// - [`SockWrapError::Io`] if writing or flushing fails (including `WriteZero`).
 ///
 /// # Examples
 /// ```
@@ -44,10 +48,86 @@ pub fn write_frame<W: Write>(writer: &mut W, payload: &[u8], max_frame_size: usi
     }
 
     let len_be = (payload.len() as u32).to_be_bytes();
-    writer.write_all(&len_be)?;
-    writer.write_all(payload)?;
+    let total = len_be.len() + payload.len();
+    let mut written = 0usize;
+
+    while written < total {
+        let res = if written < len_be.len() {
+            let bufs = [IoSlice::new(&len_be[written..]), IoSlice::new(payload)];
+            writer.write_vectored(&bufs)
+        } else {
+            writer.write(&payload[written - len_be.len()..])
+        };
+
+        match res {
+            Ok(0) => {
+                return Err(SockWrapError::Io(io::Error::new(
+                    ErrorKind::WriteZero,
+                    "failed to write whole frame",
+                )));
+            }
+            Ok(n) => written += n,
+            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+            Err(e) => return Err(SockWrapError::Io(e)),
+        }
+    }
+
     writer.flush()?;
     Ok(())
+}
+
+/// Internal helper that reads a length-prefixed frame and reports whether an error
+/// occurred *after* consuming at least one byte from `reader` (`corrupted = true`).
+///
+/// An idle timeout (`WouldBlock`/`TimedOut`) before the first header byte is read
+/// returns `corrupted = false`, leaving the stream synchronized for subsequent reads.
+pub(crate) fn read_frame_into_checked<R: Read>(
+    reader: &mut R,
+    buf: &mut Vec<u8>,
+    max_frame_size: usize,
+) -> std::result::Result<usize, (SockWrapError, bool)> {
+    let mut len_buf = [0u8; 4];
+
+    // Read the first header byte separately so an idle timeout leaves the stream aligned.
+    loop {
+        match reader.read(&mut len_buf[..1]) {
+            Ok(0) => {
+                return Err((
+                    SockWrapError::Io(io::Error::new(
+                        ErrorKind::UnexpectedEof,
+                        "peer closed connection before frame header",
+                    )),
+                    false,
+                ));
+            }
+            Ok(_) => break,
+            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+            Err(e) => return Err((SockWrapError::Io(e), false)),
+        }
+    }
+
+    // At least one byte has now been consumed: any subsequent failure desynchronizes the stream.
+    if let Err(e) = reader.read_exact(&mut len_buf[1..]) {
+        return Err((SockWrapError::Io(e), true));
+    }
+
+    let len = u32::from_be_bytes(len_buf) as usize;
+    if len > max_frame_size {
+        return Err((
+            SockWrapError::FrameTooLarge {
+                len,
+                max: max_frame_size,
+            },
+            true,
+        ));
+    }
+
+    buf.resize(len, 0);
+    if let Err(e) = reader.read_exact(buf) {
+        return Err((SockWrapError::Io(e), true));
+    }
+
+    Ok(len)
 }
 
 /// Read a single length-prefixed frame into `buf`, resizing `buf` to match the frame length.
@@ -63,20 +143,7 @@ pub fn read_frame_into<R: Read>(
     buf: &mut Vec<u8>,
     max_frame_size: usize,
 ) -> Result<usize> {
-    let mut len_buf = [0u8; 4];
-    reader.read_exact(&mut len_buf)?;
-    let len = u32::from_be_bytes(len_buf) as usize;
-
-    if len > max_frame_size {
-        return Err(SockWrapError::FrameTooLarge {
-            len,
-            max: max_frame_size,
-        });
-    }
-
-    buf.resize(len, 0);
-    reader.read_exact(buf)?;
-    Ok(len)
+    read_frame_into_checked(reader, buf, max_frame_size).map_err(|(err, _)| err)
 }
 
 /// Read a single length-prefixed frame into a newly allocated `Vec<u8>`.

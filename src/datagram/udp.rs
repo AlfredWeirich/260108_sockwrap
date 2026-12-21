@@ -4,11 +4,12 @@
 //! receive mutex that serializes `recv_from` / `request_reply` calls and keeps the base read
 //! timeout consistent across temporary overrides.
 
-use std::io;
+use std::io::{self, ErrorKind};
 use std::net::{SocketAddr, ToSocketAddrs, UdpSocket};
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd, RawFd};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 #[cfg(feature = "postcard")]
 use serde::{Serialize, de::DeserializeOwned};
@@ -29,6 +30,7 @@ use crate::error::Result;
 #[derive(Debug)]
 struct SharedUdpState {
     sock: UdpSocket,
+    nonblocking: AtomicBool,
     recv_state: Mutex<Option<Duration>>,
 }
 
@@ -37,8 +39,46 @@ impl SharedUdpState {
         let sock = UdpSocket::bind(addr)?;
         Ok(Arc::new(Self {
             sock,
+            nonblocking: AtomicBool::new(false),
             recv_state: Mutex::new(None),
         }))
+    }
+
+    fn set_nonblocking(&self, nonblocking: bool) -> io::Result<()> {
+        self.sock.set_nonblocking(nonblocking)?;
+        self.nonblocking.store(nonblocking, Ordering::Relaxed);
+        Ok(())
+    }
+
+    fn drain_pending_locked(&self) -> io::Result<usize> {
+        let was_nonblocking = self.nonblocking.load(Ordering::Relaxed);
+        if !was_nonblocking {
+            self.sock.set_nonblocking(true)?;
+        }
+
+        let mut drained = 0usize;
+        let mut scratch = [0u8; 1];
+        let loop_res = loop {
+            match self.sock.recv_from(&mut scratch) {
+                Ok(_) => drained += 1,
+                Err(e) if e.kind() == ErrorKind::WouldBlock => break Ok(drained),
+                Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                Err(e) => break Err(e),
+            }
+        };
+
+        if !was_nonblocking {
+            let _ = self.sock.set_nonblocking(false);
+        }
+        loop_res
+    }
+
+    fn drain_pending(&self) -> io::Result<usize> {
+        let _guard = self
+            .recv_state
+            .lock()
+            .map_err(|_| io::Error::other("lock poisoned"))?;
+        self.drain_pending_locked()
     }
 
     fn set_read_timeout(&self, dur: Option<Duration>) -> io::Result<()> {
@@ -66,14 +106,59 @@ impl SharedUdpState {
         reply_buf: &mut [u8],
         timeout: Duration,
     ) -> io::Result<(usize, SocketAddr)> {
+        // Resolve destination before acquiring `recv_state` to avoid blocking DNS under lock.
+        let target = addr.to_socket_addrs()?.next().ok_or_else(|| {
+            io::Error::new(
+                ErrorKind::InvalidInput,
+                "could not resolve destination socket address",
+            )
+        })?;
+
         let base = self
             .recv_state
             .lock()
             .map_err(|_| io::Error::other("lock poisoned"))?;
 
-        self.sock.send_to(req, addr)?;
+        // Validate and apply the temporary timeout BEFORE sending anything on the wire.
         self.sock.set_read_timeout(Some(timeout))?;
-        let result = self.sock.recv_from(reply_buf);
+
+        // Discard any stale datagrams queued from earlier timed-out requests or stray peers.
+        if let Err(e) = self.drain_pending_locked() {
+            let _ = self.sock.set_read_timeout(*base);
+            return Err(e);
+        }
+
+        if let Err(e) = self.sock.send_to(req, target) {
+            let _ = self.sock.set_read_timeout(*base);
+            return Err(e);
+        }
+
+        let deadline = Instant::now() + timeout;
+        let result = loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                break Err(io::Error::new(
+                    ErrorKind::TimedOut,
+                    "request_reply timed out waiting for expected peer",
+                ));
+            }
+
+            if let Err(e) = self.sock.set_read_timeout(Some(remaining)) {
+                break Err(e);
+            }
+
+            match self.sock.recv_from(reply_buf) {
+                Ok((n, peer)) => {
+                    let matches_target = peer == target
+                        || (target.ip().is_unspecified() && peer.port() == target.port());
+                    if matches_target {
+                        break Ok((n, peer));
+                    }
+                    // Ignore datagrams from unexpected peers until deadline.
+                }
+                Err(e) => break Err(e),
+            }
+        };
 
         let _ = self.sock.set_read_timeout(*base);
         result
@@ -152,7 +237,7 @@ impl UdpServer {
     /// # Errors
     /// Returns any OS error from [`UdpSocket::set_nonblocking`].
     pub fn set_nonblocking(&self, nonblocking: bool) -> io::Result<()> {
-        self.inner.sock.set_nonblocking(nonblocking)
+        self.inner.set_nonblocking(nonblocking)
     }
 
     /// Serialize `msg` with `postcard` and send it to `addr`.
@@ -317,6 +402,16 @@ impl UdpClient {
         self.inner.request_reply(addr, req, reply_buf, timeout)
     }
 
+    /// Drain and discard any datagrams currently buffered in the kernel receive queue.
+    ///
+    /// Returns the number of discarded datagrams.
+    ///
+    /// # Errors
+    /// Returns any I/O error encountered while draining or toggling nonblocking mode.
+    pub fn drain_pending(&self) -> io::Result<usize> {
+        self.inner.drain_pending()
+    }
+
     /// Set the socket read timeout and record it as the base timeout restored after
     /// [`request_reply`](Self::request_reply).
     ///
@@ -339,7 +434,7 @@ impl UdpClient {
     /// # Errors
     /// Returns any OS error from [`UdpSocket::set_nonblocking`].
     pub fn set_nonblocking(&self, nonblocking: bool) -> io::Result<()> {
-        self.inner.sock.set_nonblocking(nonblocking)
+        self.inner.set_nonblocking(nonblocking)
     }
 
     /// Serialize `msg` with `postcard` and send it to `addr`.

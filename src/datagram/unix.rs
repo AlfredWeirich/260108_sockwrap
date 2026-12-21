@@ -12,12 +12,12 @@ use std::fs;
 use std::io::{self, ErrorKind};
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd, RawFd};
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::FileTypeExt;
-use std::os::unix::net::{SocketAddr, UnixDatagram};
+use std::os::unix::fs::{FileTypeExt, MetadataExt};
+use std::os::unix::net::{SocketAddr, UnixDatagram, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 #[cfg(feature = "postcard")]
 use serde::{Serialize, de::DeserializeOwned};
@@ -71,10 +71,42 @@ pub fn unique_tmp_socket_path(prefix: &str) -> PathBuf {
     path
 }
 
-/// Validate a Unix socket path length and safely remove a stale socket file if present.
+/// Distinguishes Unix socket types when probing an existing socket path for liveness.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum UnixSocketKind {
+    Datagram,
+    Stream,
+}
+
+/// Read `(dev, ino)` for `path` so `Drop` can verify ownership before unlinking.
+pub(crate) fn socket_file_id(path: &Path) -> Option<(u64, u64)> {
+    fs::symlink_metadata(path)
+        .ok()
+        .map(|meta| (meta.dev(), meta.ino()))
+}
+
+/// Remove `path` only if its current `(dev, ino)` still matches `expected_id`.
 ///
-/// Refuses to remove non-socket filesystem entries to prevent accidental data loss.
-pub(crate) fn prepare_unix_socket_path(path: &Path) -> io::Result<()> {
+/// Prevents a delayed `Drop` of an older server from deleting a newer server's socket file.
+pub(crate) fn unlink_if_same_inode(path: &Path, expected_id: Option<(u64, u64)>) {
+    if let Some((expected_dev, expected_ino)) = expected_id {
+        if let Ok(meta) = fs::symlink_metadata(path)
+            && meta.dev() == expected_dev
+            && meta.ino() == expected_ino
+        {
+            let _ = fs::remove_file(path);
+        }
+    } else {
+        let _ = fs::remove_file(path);
+    }
+}
+
+/// Validate a Unix socket path length and safely remove a *stale* socket file if present.
+///
+/// - Refuses to remove non-socket filesystem entries (`AlreadyExists`).
+/// - Probes existing socket files to ensure no live process is bound (`AddrInUse`).
+/// - Only removes the socket file when the OS confirms `ConnectionRefused` (stale/orphaned).
+pub(crate) fn prepare_unix_socket_path(path: &Path, kind: UnixSocketKind) -> io::Result<()> {
     if path.as_os_str().as_bytes().len() >= MAX_SOCK_PATH_LEN {
         return Err(io::Error::new(
             ErrorKind::InvalidInput,
@@ -84,13 +116,30 @@ pub(crate) fn prepare_unix_socket_path(path: &Path) -> io::Result<()> {
 
     match fs::symlink_metadata(path) {
         Ok(meta) => {
-            if meta.file_type().is_socket() {
-                fs::remove_file(path)?;
-            } else {
+            if !meta.file_type().is_socket() {
                 return Err(io::Error::new(
                     ErrorKind::AlreadyExists,
                     format!("refusing to remove non-socket file at {}", path.display()),
                 ));
+            }
+
+            let probe_result = match kind {
+                UnixSocketKind::Stream => UnixStream::connect(path).map(|_| ()),
+                UnixSocketKind::Datagram => UnixDatagram::unbound()?.connect(path),
+            };
+
+            match probe_result {
+                Ok(()) => {
+                    return Err(io::Error::new(
+                        ErrorKind::AddrInUse,
+                        format!("socket already in use at {}", path.display()),
+                    ));
+                }
+                Err(e) if e.kind() == ErrorKind::ConnectionRefused => {
+                    fs::remove_file(path)?;
+                }
+                Err(e) if e.kind() == ErrorKind::NotFound => {}
+                Err(e) => return Err(e),
             }
         }
         Err(e) if e.kind() == ErrorKind::NotFound => {}
@@ -105,29 +154,81 @@ pub(crate) fn prepare_unix_socket_path(path: &Path) -> io::Result<()> {
 struct SharedState {
     sock: UnixDatagram,
     path: PathBuf,
+    file_id: Option<(u64, u64)>,
     unlink_on_drop: AtomicBool,
+    nonblocking: AtomicBool,
     recv_state: Mutex<Option<Duration>>,
 }
 
 impl Drop for SharedState {
     fn drop(&mut self) {
         if self.unlink_on_drop.load(Ordering::Relaxed) {
-            let _ = fs::remove_file(&self.path);
+            unlink_if_same_inode(&self.path, self.file_id);
         }
+    }
+}
+
+fn paths_match(actual: &Path, expected: &Path) -> bool {
+    if actual == expected {
+        return true;
+    }
+    match (fs::canonicalize(actual), fs::canonicalize(expected)) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => false,
     }
 }
 
 impl SharedState {
     fn bind(path: PathBuf) -> io::Result<Arc<Self>> {
-        prepare_unix_socket_path(&path)?;
+        prepare_unix_socket_path(&path, UnixSocketKind::Datagram)?;
         let sock = UnixDatagram::bind(&path)?;
+        let file_id = socket_file_id(&path);
 
         Ok(Arc::new(SharedState {
             sock,
             path,
+            file_id,
             unlink_on_drop: AtomicBool::new(true),
+            nonblocking: AtomicBool::new(false),
             recv_state: Mutex::new(None),
         }))
+    }
+
+    fn set_nonblocking(&self, nonblocking: bool) -> io::Result<()> {
+        self.sock.set_nonblocking(nonblocking)?;
+        self.nonblocking.store(nonblocking, Ordering::Relaxed);
+        Ok(())
+    }
+
+    fn drain_pending_locked(&self) -> io::Result<usize> {
+        let was_nonblocking = self.nonblocking.load(Ordering::Relaxed);
+        if !was_nonblocking {
+            self.sock.set_nonblocking(true)?;
+        }
+
+        let mut drained = 0usize;
+        let mut scratch = [0u8; 1];
+        let loop_res = loop {
+            match self.sock.recv_from(&mut scratch) {
+                Ok(_) => drained += 1,
+                Err(e) if e.kind() == ErrorKind::WouldBlock => break Ok(drained),
+                Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                Err(e) => break Err(e),
+            }
+        };
+
+        if !was_nonblocking {
+            let _ = self.sock.set_nonblocking(false);
+        }
+        loop_res
+    }
+
+    fn drain_pending(&self) -> io::Result<usize> {
+        let _guard = self
+            .recv_state
+            .lock()
+            .map_err(|_| io::Error::other("lock poisoned"))?;
+        self.drain_pending_locked()
     }
 
     fn set_read_timeout(&self, dur: Option<Duration>) -> io::Result<()> {
@@ -155,14 +256,53 @@ impl SharedState {
         reply_buf: &mut [u8],
         timeout: Duration,
     ) -> io::Result<(usize, SocketAddr)> {
+        let expected_path = server_path.as_ref();
         let base = self
             .recv_state
             .lock()
             .map_err(|_| io::Error::other("lock poisoned"))?;
 
-        self.sock.send_to(req, server_path.as_ref())?;
+        // Validate and apply the temporary timeout BEFORE sending anything on the wire.
         self.sock.set_read_timeout(Some(timeout))?;
-        let result = self.sock.recv_from(reply_buf);
+
+        // Discard any stale datagrams queued from earlier timed-out requests or stray peers.
+        if let Err(e) = self.drain_pending_locked() {
+            let _ = self.sock.set_read_timeout(*base);
+            return Err(e);
+        }
+
+        if let Err(e) = self.sock.send_to(req, expected_path) {
+            let _ = self.sock.set_read_timeout(*base);
+            return Err(e);
+        }
+
+        let deadline = Instant::now() + timeout;
+        let result = loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                break Err(io::Error::new(
+                    ErrorKind::TimedOut,
+                    "request_reply timed out waiting for expected peer",
+                ));
+            }
+
+            if let Err(e) = self.sock.set_read_timeout(Some(remaining)) {
+                break Err(e);
+            }
+
+            match self.sock.recv_from(reply_buf) {
+                Ok((n, peer)) => {
+                    if peer
+                        .as_pathname()
+                        .is_some_and(|p| paths_match(p, expected_path))
+                    {
+                        break Ok((n, peer));
+                    }
+                    // Ignore datagrams from unexpected or anonymous peers until deadline.
+                }
+                Err(e) => break Err(e),
+            }
+        };
 
         let _ = self.sock.set_read_timeout(*base);
         result
@@ -280,7 +420,7 @@ impl UnixServer {
     /// # Errors
     /// Returns any OS error from [`UnixDatagram::set_nonblocking`].
     pub fn set_nonblocking(&self, nonblocking: bool) -> io::Result<()> {
-        self.inner.sock.set_nonblocking(nonblocking)
+        self.inner.set_nonblocking(nonblocking)
     }
 
     /// Serialize `msg` with `postcard` and send it to `path`.
@@ -470,6 +610,16 @@ impl UnixClientBound {
             .request_reply(server_path, req, reply_buf, timeout)
     }
 
+    /// Drain and discard any datagrams currently buffered in the kernel receive queue.
+    ///
+    /// Returns the number of discarded datagrams.
+    ///
+    /// # Errors
+    /// Returns any I/O error encountered while draining or toggling nonblocking mode.
+    pub fn drain_pending(&self) -> io::Result<usize> {
+        self.inner.drain_pending()
+    }
+
     /// Set the socket read timeout and record it as the base timeout restored after
     /// [`request_reply`](Self::request_reply).
     ///
@@ -492,7 +642,7 @@ impl UnixClientBound {
     /// # Errors
     /// Returns any OS error from [`UnixDatagram::set_nonblocking`].
     pub fn set_nonblocking(&self, nonblocking: bool) -> io::Result<()> {
-        self.inner.sock.set_nonblocking(nonblocking)
+        self.inner.set_nonblocking(nonblocking)
     }
 
     /// Serialize `msg` with `postcard` and send it to `path`.

@@ -6,7 +6,6 @@
 //! [`SockWrapError`].
 
 use std::io;
-use std::path::PathBuf;
 
 use thiserror::Error;
 
@@ -17,25 +16,9 @@ pub enum SockWrapError {
     #[error("I/O error: {0}")]
     Io(#[from] io::Error),
 
-    /// A Unix domain socket path exceeded the conservative OS-safe byte limit.
-    #[error("socket path length {len} exceeds maximum {max} bytes")]
-    PathTooLong {
-        /// Actual byte length of the supplied path.
-        len: usize,
-        /// Maximum allowed byte length.
-        max: usize,
-    },
-
-    /// The target Unix socket path already exists and is not a socket file.
-    ///
-    /// `sockwrap` refuses to unlink regular files, directories, or symlinks to
-    /// prevent accidental data loss.
-    #[error("refusing to remove non-socket file at {0}")]
-    NotASocket(PathBuf),
-
     /// An internal synchronization mutex was poisoned because a thread panicked
     /// while holding it.
-    #[error("internal receive lock poisoned")]
+    #[error("internal lock poisoned")]
     LockPoisoned,
 
     /// An outgoing or incoming stream frame exceeded the configured maximum payload size.
@@ -46,6 +29,11 @@ pub enum SockWrapError {
         /// Configured upper bound in bytes.
         max: usize,
     },
+
+    /// Stream framing became desynchronized after an oversized frame or a mid-frame
+    /// read error/timeout. The connection can no longer be read safely and must be closed.
+    #[error("stream framing desynchronized; connection must be closed")]
+    StreamCorrupted,
 
     /// A `postcard` serialization or deserialization error.
     ///

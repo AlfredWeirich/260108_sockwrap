@@ -25,7 +25,7 @@ use rkyv::{
 };
 
 use crate::error::{Result, SockWrapError};
-use crate::stream::framing::{DEFAULT_MAX_FRAME_SIZE, read_frame, read_frame_into, write_frame};
+use crate::stream::framing::{DEFAULT_MAX_FRAME_SIZE, read_frame_into_checked, write_frame};
 
 #[derive(Debug)]
 struct SharedTcpListener {
@@ -104,11 +104,17 @@ impl AsRawFd for TcpStreamListener {
     }
 }
 
+#[derive(Debug, Default)]
+struct RecvState {
+    base_timeout: Option<Duration>,
+    corrupted: bool,
+}
+
 #[derive(Debug)]
 struct SharedTcpConn {
     stream: TcpStream,
     write_lock: Mutex<()>,
-    recv_state: Mutex<Option<Duration>>,
+    recv_state: Mutex<RecvState>,
     max_frame_size: AtomicUsize,
 }
 
@@ -150,7 +156,7 @@ impl TcpStreamConn {
             inner: Arc::new(SharedTcpConn {
                 stream,
                 write_lock: Mutex::new(()),
-                recv_state: Mutex::new(None),
+                recv_state: Mutex::new(RecvState::default()),
                 max_frame_size: AtomicUsize::new(max_frame_size),
             }),
         }
@@ -174,6 +180,17 @@ impl TcpStreamConn {
     #[must_use]
     pub fn max_frame_size(&self) -> usize {
         self.inner.max_frame_size.load(Ordering::Relaxed)
+    }
+
+    /// Return `true` if stream framing has been desynchronized (e.g., after an oversized
+    /// frame or a mid-frame read timeout/error) and the connection must be closed.
+    #[must_use]
+    pub fn is_corrupted(&self) -> bool {
+        self.inner
+            .recv_state
+            .lock()
+            .map(|state| state.corrupted)
+            .unwrap_or(true)
     }
 
     /// Return the local socket address of this connection.
@@ -217,17 +234,17 @@ impl TcpStreamConn {
 
     /// Receive a single length-prefixed frame into a newly allocated `Vec<u8>`.
     ///
+    /// An idle timeout before the first header byte is received leaves the stream aligned
+    /// and recoverable. An oversized frame or mid-frame read error marks the connection
+    /// corrupted so subsequent reads return [`SockWrapError::StreamCorrupted`].
+    ///
     /// # Errors
-    /// Returns [`SockWrapError::FrameTooLarge`], [`SockWrapError::LockPoisoned`],
-    /// or [`SockWrapError::Io`] (including `UnexpectedEof` if the peer closed the connection).
+    /// Returns [`SockWrapError::StreamCorrupted`], [`SockWrapError::FrameTooLarge`],
+    /// [`SockWrapError::LockPoisoned`], or [`SockWrapError::Io`].
     pub fn recv_frame(&self) -> Result<Vec<u8>> {
-        let _rguard = self
-            .inner
-            .recv_state
-            .lock()
-            .map_err(|_| SockWrapError::LockPoisoned)?;
-        let mut stream = &self.inner.stream;
-        read_frame(&mut stream, self.max_frame_size())
+        let mut buf = Vec::new();
+        self.recv_frame_into(&mut buf)?;
+        Ok(buf)
     }
 
     /// Receive a single length-prefixed frame into `buf`, reusing its allocation.
@@ -235,16 +252,27 @@ impl TcpStreamConn {
     /// Returns the number of payload bytes read.
     ///
     /// # Errors
-    /// Returns [`SockWrapError::FrameTooLarge`], [`SockWrapError::LockPoisoned`],
-    /// or [`SockWrapError::Io`].
+    /// Returns [`SockWrapError::StreamCorrupted`], [`SockWrapError::FrameTooLarge`],
+    /// [`SockWrapError::LockPoisoned`], or [`SockWrapError::Io`].
     pub fn recv_frame_into(&self, buf: &mut Vec<u8>) -> Result<usize> {
-        let _rguard = self
+        let mut state = self
             .inner
             .recv_state
             .lock()
             .map_err(|_| SockWrapError::LockPoisoned)?;
+        if state.corrupted {
+            return Err(SockWrapError::StreamCorrupted);
+        }
         let mut stream = &self.inner.stream;
-        read_frame_into(&mut stream, buf, self.max_frame_size())
+        match read_frame_into_checked(&mut stream, buf, self.max_frame_size()) {
+            Ok(n) => Ok(n),
+            Err((err, corrupted)) => {
+                if corrupted {
+                    state.corrupted = true;
+                }
+                Err(err)
+            }
+        }
     }
 
     /// Send `req` as a frame and wait for a single reply frame within `timeout`.
@@ -253,29 +281,47 @@ impl TcpStreamConn {
     /// previously configured base timeout afterward.
     ///
     /// # Errors
-    /// Returns [`SockWrapError::FrameTooLarge`], [`SockWrapError::LockPoisoned`],
-    /// or [`SockWrapError::Io`].
+    /// Returns [`SockWrapError::StreamCorrupted`], [`SockWrapError::FrameTooLarge`],
+    /// [`SockWrapError::LockPoisoned`], or [`SockWrapError::Io`].
     pub fn request_reply(&self, req: &[u8], timeout: Duration) -> Result<Vec<u8>> {
-        let base = self
+        let mut state = self
             .inner
             .recv_state
             .lock()
             .map_err(|_| SockWrapError::LockPoisoned)?;
+        if state.corrupted {
+            return Err(SockWrapError::StreamCorrupted);
+        }
 
-        {
+        // Validate and apply the temporary timeout BEFORE sending the request frame.
+        self.inner.stream.set_read_timeout(Some(timeout))?;
+
+        let write_res = {
             let _wguard = self
                 .inner
                 .write_lock
                 .lock()
                 .map_err(|_| SockWrapError::LockPoisoned)?;
             let mut stream = &self.inner.stream;
-            write_frame(&mut stream, req, self.max_frame_size())?;
+            write_frame(&mut stream, req, self.max_frame_size())
+        };
+        if let Err(e) = write_res {
+            let _ = self.inner.stream.set_read_timeout(state.base_timeout);
+            return Err(e);
         }
 
-        self.inner.stream.set_read_timeout(Some(timeout))?;
         let mut stream = &self.inner.stream;
-        let result = read_frame(&mut stream, self.max_frame_size());
-        let _ = self.inner.stream.set_read_timeout(*base);
+        let mut buf = Vec::new();
+        let result = match read_frame_into_checked(&mut stream, &mut buf, self.max_frame_size()) {
+            Ok(_) => Ok(buf),
+            Err((err, corrupted)) => {
+                if corrupted {
+                    state.corrupted = true;
+                }
+                Err(err)
+            }
+        };
+        let _ = self.inner.stream.set_read_timeout(state.base_timeout);
         result
     }
 
@@ -283,15 +329,16 @@ impl TcpStreamConn {
     /// [`request_reply`](Self::request_reply).
     ///
     /// # Errors
-    /// Returns `InvalidInput` if `dur` is `Some(Duration::ZERO)`, or any OS error.
-    pub fn set_read_timeout(&self, dur: Option<Duration>) -> io::Result<()> {
-        let mut base = self
+    /// Returns [`SockWrapError::LockPoisoned`] or [`SockWrapError::Io`] (e.g. `InvalidInput`
+    /// if `dur` is `Some(Duration::ZERO)`).
+    pub fn set_read_timeout(&self, dur: Option<Duration>) -> Result<()> {
+        let mut state = self
             .inner
             .recv_state
             .lock()
-            .map_err(|_| io::Error::other("lock poisoned"))?;
+            .map_err(|_| SockWrapError::LockPoisoned)?;
         self.inner.stream.set_read_timeout(dur)?;
-        *base = dur;
+        state.base_timeout = dur;
         Ok(())
     }
 
