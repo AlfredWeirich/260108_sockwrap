@@ -202,6 +202,10 @@ impl SharedState {
     }
 
     fn set_nonblocking(&self, nonblocking: bool) -> io::Result<()> {
+        let _guard = self
+            .recv_state
+            .lock()
+            .map_err(|_| io::Error::other("lock poisoned"))?;
         self.sock.set_nonblocking(nonblocking)?;
         self.nonblocking.store(nonblocking, Ordering::Relaxed);
         Ok(())
@@ -336,11 +340,14 @@ pub struct UnixServer {
 impl UnixServer {
     /// Bind a new Unix Domain datagram server to `path`.
     ///
-    /// If a stale Unix socket file already exists at `path`, it is removed before binding.
+    /// If a stale (orphaned) Unix socket file already exists at `path`, it is removed
+    /// before binding.
     ///
     /// # Errors
-    /// - [`ErrorKind::InvalidInput`] if `path` is 100 bytes or longer.
+    /// - [`ErrorKind::InvalidInput`] if `path` exceeds the platform limit (`103` bytes on
+    ///   macOS/BSD, `107` bytes on Linux).
     /// - [`ErrorKind::AlreadyExists`] if a non-socket file exists at `path`.
+    /// - [`ErrorKind::AddrInUse`] if an active server is already bound to `path`.
     /// - Any OS error returned by [`UnixDatagram::bind`] or filesystem metadata checks.
     pub fn bind<P: AsRef<Path>>(path: P) -> io::Result<Self> {
         Ok(Self {
@@ -574,11 +581,14 @@ pub struct UnixClientBound {
 impl UnixClientBound {
     /// Bind the client socket to a specific filesystem `path`.
     ///
-    /// Safely removes any stale Unix socket file at `path`; refuses to delete regular files.
+    /// Safely removes any stale Unix socket file at `path`; refuses to delete regular files
+    /// or hijack active sockets.
     ///
     /// # Errors
-    /// - [`ErrorKind::InvalidInput`] if `path` is 100 bytes or longer.
+    /// - [`ErrorKind::InvalidInput`] if `path` exceeds the platform limit (`103` bytes on
+    ///   macOS/BSD, `107` bytes on Linux).
     /// - [`ErrorKind::AlreadyExists`] if a non-socket file exists at `path`.
+    /// - [`ErrorKind::AddrInUse`] if an active socket is already bound to `path`.
     /// - Any OS error from [`UnixDatagram::bind`].
     pub fn bind<P: AsRef<Path>>(path: P) -> io::Result<Self> {
         Ok(Self {
@@ -639,10 +649,12 @@ impl UnixClientBound {
     /// temporarily sets the socket read timeout to `timeout`, and restores the previously
     /// configured base timeout afterward.
     ///
-    /// # Stale Replies
-    /// If a request times out and the server still replies later, that late datagram remains
-    /// in the kernel receive queue and may be read by a subsequent call. Use application-level
-    /// correlation IDs if your protocol must recover from timeouts on the same client socket.
+    /// # Stale & Stray Replies
+    /// Before sending `req`, any datagrams already queued in the kernel receive buffer are
+    /// drained automatically, and incoming packets from unexpected or anonymous peers are
+    /// ignored until `timeout` expires. However, if a late reply from `server_path` arrives
+    /// *after* a subsequent `request_reply` has already sent its new request to the same
+    /// server, application-level correlation IDs are still required to distinguish them.
     ///
     /// # Errors
     /// Returns an I/O error if sending fails, `timeout` is zero, the receive times out,

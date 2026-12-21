@@ -15,6 +15,61 @@ use crate::error::{Result, SockWrapError};
 /// Default maximum frame payload size (4 MiB).
 pub const DEFAULT_MAX_FRAME_SIZE: usize = 4 * 1024 * 1024;
 
+/// Internal helper that writes a length-prefixed frame and reports whether an error
+/// occurred *after* writing at least one byte (`corrupted = true`).
+///
+/// If validation fails (`FrameTooLarge`) or the very first write fails with `0` bytes
+/// written (e.g. immediate `WouldBlock`), `corrupted` is `false`.
+pub(crate) fn write_frame_checked<W: Write>(
+    writer: &mut W,
+    payload: &[u8],
+    max_frame_size: usize,
+) -> std::result::Result<(), (SockWrapError, bool)> {
+    let effective_max = max_frame_size.min(u32::MAX as usize);
+    if payload.len() > effective_max {
+        return Err((
+            SockWrapError::FrameTooLarge {
+                len: payload.len(),
+                max: effective_max,
+            },
+            false,
+        ));
+    }
+
+    let len_be = (payload.len() as u32).to_be_bytes();
+    let total = len_be.len() + payload.len();
+    let mut written = 0usize;
+
+    while written < total {
+        let res = if written < len_be.len() {
+            let bufs = [IoSlice::new(&len_be[written..]), IoSlice::new(payload)];
+            writer.write_vectored(&bufs)
+        } else {
+            writer.write(&payload[written - len_be.len()..])
+        };
+
+        match res {
+            Ok(0) => {
+                return Err((
+                    SockWrapError::Io(io::Error::new(
+                        ErrorKind::WriteZero,
+                        "failed to write whole frame",
+                    )),
+                    written > 0,
+                ));
+            }
+            Ok(n) => written += n,
+            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+            Err(e) => return Err((SockWrapError::Io(e), written > 0)),
+        }
+    }
+
+    if let Err(e) = writer.flush() {
+        return Err((SockWrapError::Io(e), written > 0));
+    }
+    Ok(())
+}
+
 /// Write a single length-prefixed frame (`u32` big-endian length followed by `payload`)
 /// using vectored I/O (`write_vectored`) and flush `writer`.
 ///
@@ -39,56 +94,20 @@ pub const DEFAULT_MAX_FRAME_SIZE: usize = 4 * 1024 * 1024;
 /// # Ok::<(), sockwrap::SockWrapError>(())
 /// ```
 pub fn write_frame<W: Write>(writer: &mut W, payload: &[u8], max_frame_size: usize) -> Result<()> {
-    let effective_max = max_frame_size.min(u32::MAX as usize);
-    if payload.len() > effective_max {
-        return Err(SockWrapError::FrameTooLarge {
-            len: payload.len(),
-            max: effective_max,
-        });
-    }
-
-    let len_be = (payload.len() as u32).to_be_bytes();
-    let total = len_be.len() + payload.len();
-    let mut written = 0usize;
-
-    while written < total {
-        let res = if written < len_be.len() {
-            let bufs = [IoSlice::new(&len_be[written..]), IoSlice::new(payload)];
-            writer.write_vectored(&bufs)
-        } else {
-            writer.write(&payload[written - len_be.len()..])
-        };
-
-        match res {
-            Ok(0) => {
-                return Err(SockWrapError::Io(io::Error::new(
-                    ErrorKind::WriteZero,
-                    "failed to write whole frame",
-                )));
-            }
-            Ok(n) => written += n,
-            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
-            Err(e) => return Err(SockWrapError::Io(e)),
-        }
-    }
-
-    writer.flush()?;
-    Ok(())
+    write_frame_checked(writer, payload, max_frame_size).map_err(|(err, _)| err)
 }
 
-/// Internal helper that reads a length-prefixed frame and reports whether an error
-/// occurred *after* consuming at least one byte from `reader` (`corrupted = true`).
+/// Shared header reader for framed streams.
 ///
-/// An idle timeout (`WouldBlock`/`TimedOut`) before the first header byte is read
-/// returns `corrupted = false`, leaving the stream synchronized for subsequent reads.
-pub(crate) fn read_frame_into_checked<R: Read>(
+/// Reads the first byte separately so an idle timeout (`WouldBlock`/`TimedOut`) before a
+/// frame begins leaves the stream synchronized (`corrupted = false`). Once at least one
+/// byte is consumed, any subsequent error or oversized length marks `corrupted = true`.
+fn read_frame_len_checked<R: Read>(
     reader: &mut R,
-    buf: &mut Vec<u8>,
     max_frame_size: usize,
 ) -> std::result::Result<usize, (SockWrapError, bool)> {
     let mut len_buf = [0u8; 4];
 
-    // Read the first header byte separately so an idle timeout leaves the stream aligned.
     loop {
         match reader.read(&mut len_buf[..1]) {
             Ok(0) => {
@@ -106,7 +125,6 @@ pub(crate) fn read_frame_into_checked<R: Read>(
         }
     }
 
-    // At least one byte has now been consumed: any subsequent failure desynchronizes the stream.
     if let Err(e) = reader.read_exact(&mut len_buf[1..]) {
         return Err((SockWrapError::Io(e), true));
     }
@@ -122,11 +140,21 @@ pub(crate) fn read_frame_into_checked<R: Read>(
         ));
     }
 
+    Ok(len)
+}
+
+/// Internal helper that reads a length-prefixed frame into `Vec<u8>` and reports whether
+/// an error occurred *after* consuming at least one byte from `reader` (`corrupted = true`).
+pub(crate) fn read_frame_into_checked<R: Read>(
+    reader: &mut R,
+    buf: &mut Vec<u8>,
+    max_frame_size: usize,
+) -> std::result::Result<usize, (SockWrapError, bool)> {
+    let len = read_frame_len_checked(reader, max_frame_size)?;
     buf.resize(len, 0);
     if let Err(e) = reader.read_exact(buf) {
         return Err((SockWrapError::Io(e), true));
     }
-
     Ok(len)
 }
 
@@ -165,44 +193,10 @@ pub(crate) fn read_frame_into_aligned_checked<R: Read>(
     buf: &mut rkyv::util::AlignedVec,
     max_frame_size: usize,
 ) -> std::result::Result<usize, (SockWrapError, bool)> {
-    let mut len_buf = [0u8; 4];
-
-    loop {
-        match reader.read(&mut len_buf[..1]) {
-            Ok(0) => {
-                return Err((
-                    SockWrapError::Io(io::Error::new(
-                        ErrorKind::UnexpectedEof,
-                        "peer closed connection before frame header",
-                    )),
-                    false,
-                ));
-            }
-            Ok(_) => break,
-            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
-            Err(e) => return Err((SockWrapError::Io(e), false)),
-        }
-    }
-
-    if let Err(e) = reader.read_exact(&mut len_buf[1..]) {
-        return Err((SockWrapError::Io(e), true));
-    }
-
-    let len = u32::from_be_bytes(len_buf) as usize;
-    if len > max_frame_size {
-        return Err((
-            SockWrapError::FrameTooLarge {
-                len,
-                max: max_frame_size,
-            },
-            true,
-        ));
-    }
-
+    let len = read_frame_len_checked(reader, max_frame_size)?;
     buf.resize(len, 0);
     if let Err(e) = reader.read_exact(buf.as_mut_slice()) {
         return Err((SockWrapError::Io(e), true));
     }
-
     Ok(len)
 }

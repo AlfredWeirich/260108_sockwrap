@@ -710,6 +710,81 @@ mod tests {
     }
 
     #[test]
+    fn test_write_side_partial_failure_corruption_tracking() {
+        use std::io::{self, Write};
+
+        struct FailAfterN {
+            remaining_before_err: usize,
+        }
+
+        impl Write for FailAfterN {
+            fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+                if self.remaining_before_err == 0 {
+                    return Err(io::Error::new(io::ErrorKind::TimedOut, "simulated timeout"));
+                }
+                let n = data.len().min(self.remaining_before_err);
+                self.remaining_before_err -= n;
+                Ok(n)
+            }
+
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        // 1) Failure at 0 bytes written -> NOT corrupted.
+        let mut zero_writer = FailAfterN {
+            remaining_before_err: 0,
+        };
+        let (_err, corrupted) =
+            stream::framing::write_frame_checked(&mut zero_writer, b"hello", 64).unwrap_err();
+        assert!(!corrupted);
+
+        // 2) Oversized frame rejected before writing -> NOT corrupted.
+        let mut ok_writer = Vec::new();
+        let (err, corrupted) =
+            stream::framing::write_frame_checked(&mut ok_writer, b"too-long", 3).unwrap_err();
+        assert!(matches!(err, SockWrapError::FrameTooLarge { .. }));
+        assert!(!corrupted);
+
+        // 3) Failure after >= 1 byte written -> CORRUPTED.
+        let mut partial_writer = FailAfterN {
+            remaining_before_err: 3,
+        };
+        let (_err, corrupted) =
+            stream::framing::write_frame_checked(&mut partial_writer, b"hello", 64).unwrap_err();
+        assert!(corrupted);
+
+        // 4) Integration check on TcpStreamConn: nonblocking partial write of a huge payload
+        //    overflows the OS send buffer mid-frame and marks the connection corrupted.
+        let listener = TcpStreamListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let client = TcpStreamConn::connect(addr)
+            .unwrap()
+            .with_max_frame_size(16 * 1024 * 1024);
+        let (_srv_conn, _) = listener.accept().unwrap();
+
+        // Pre-write validation failure (`FrameTooLarge`) must NOT corrupt the connection.
+        let small_limit_client = client.clone().with_max_frame_size(4);
+        assert!(matches!(
+            small_limit_client.send_frame(b"12345"),
+            Err(SockWrapError::FrameTooLarge { .. })
+        ));
+        assert!(!client.is_corrupted());
+        client.set_max_frame_size(16 * 1024 * 1024);
+
+        client.set_nonblocking(true).unwrap();
+        let huge = vec![0x55u8; 8 * 1024 * 1024];
+        let err = client.send_frame(&huge).unwrap_err();
+        assert!(matches!(err, SockWrapError::Io(_)));
+        assert!(client.is_corrupted());
+        assert!(matches!(
+            client.send_frame(b"tiny"),
+            Err(SockWrapError::StreamCorrupted)
+        ));
+    }
+
+    #[test]
     fn test_stream_request_reply_into_reuses_buffer() {
         let listener = TcpStreamListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();

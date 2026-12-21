@@ -45,6 +45,10 @@ impl SharedUdpState {
     }
 
     fn set_nonblocking(&self, nonblocking: bool) -> io::Result<()> {
+        let _guard = self
+            .recv_state
+            .lock()
+            .map_err(|_| io::Error::other("lock poisoned"))?;
         self.sock.set_nonblocking(nonblocking)?;
         self.nonblocking.store(nonblocking, Ordering::Relaxed);
         Ok(())

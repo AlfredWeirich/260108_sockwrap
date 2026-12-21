@@ -32,7 +32,9 @@ use crate::datagram::unix::{
     UnixSocketKind, prepare_unix_socket_path, socket_file_id, unlink_if_same_inode,
 };
 use crate::error::{Result, SockWrapError};
-use crate::stream::framing::{DEFAULT_MAX_FRAME_SIZE, read_frame_into_checked, write_frame};
+use crate::stream::framing::{
+    DEFAULT_MAX_FRAME_SIZE, read_frame_into_checked, write_frame_checked,
+};
 
 #[derive(Debug)]
 struct SharedUnixListener {
@@ -63,11 +65,14 @@ pub struct UnixStreamListener {
 impl UnixStreamListener {
     /// Bind a Unix stream listener to `path`.
     ///
-    /// Safely removes a stale Unix socket file if present; refuses to delete regular files.
+    /// Safely removes a stale Unix socket file if present; refuses to delete regular files
+    /// or overwrite an active listener.
     ///
     /// # Errors
-    /// - `InvalidInput` if `path` is 100 bytes or longer.
+    /// - `InvalidInput` if `path` exceeds the platform limit (`103` bytes on macOS/BSD,
+    ///   `107` bytes on Linux).
     /// - `AlreadyExists` if a non-socket file exists at `path`.
+    /// - `AddrInUse` if an active listener is already bound to `path`.
     /// - Any OS error from [`UnixListener::bind`].
     pub fn bind<P: AsRef<Path>>(path: P) -> io::Result<Self> {
         let path = path.as_ref().to_path_buf();
@@ -153,7 +158,8 @@ struct RecvState {
 #[derive(Debug)]
 struct SharedUnixConn {
     stream: UnixStream,
-    write_lock: Mutex<()>,
+    /// Serializes frame writes and tracks write-side framing corruption (`true` = corrupted).
+    write_lock: Mutex<bool>,
     recv_state: Mutex<RecvState>,
     max_frame_size: AtomicUsize,
 }
@@ -186,7 +192,7 @@ impl UnixStreamConn {
         Self {
             inner: Arc::new(SharedUnixConn {
                 stream,
-                write_lock: Mutex::new(()),
+                write_lock: Mutex::new(false),
                 recv_state: Mutex::new(RecvState::default()),
                 max_frame_size: AtomicUsize::new(max_frame_size),
             }),
@@ -213,30 +219,53 @@ impl UnixStreamConn {
         self.inner.max_frame_size.load(Ordering::Relaxed)
     }
 
-    /// Return `true` if stream framing has been desynchronized (e.g., after an oversized
-    /// frame or a mid-frame read timeout/error) and the connection must be closed.
+    /// Return `true` if either read or write stream framing has been desynchronized
+    /// (e.g., after an oversized frame or a mid-frame timeout/partial-write error)
+    /// and the connection must be closed.
     #[must_use]
     pub fn is_corrupted(&self) -> bool {
-        self.inner
+        let r_bad = self
+            .inner
             .recv_state
             .lock()
             .map(|state| state.corrupted)
-            .unwrap_or(true)
+            .unwrap_or(true);
+        let w_bad = self
+            .inner
+            .write_lock
+            .lock()
+            .map(|corrupted| *corrupted)
+            .unwrap_or(true);
+        r_bad || w_bad
     }
 
     /// Send a single length-prefixed frame containing `payload`.
     ///
+    /// If a partial write error occurs mid-frame, the write half is marked corrupted so
+    /// subsequent sends return [`SockWrapError::StreamCorrupted`].
+    ///
     /// # Errors
-    /// Returns [`SockWrapError::FrameTooLarge`], [`SockWrapError::LockPoisoned`],
-    /// or [`SockWrapError::Io`].
+    /// Returns [`SockWrapError::StreamCorrupted`], [`SockWrapError::FrameTooLarge`],
+    /// [`SockWrapError::LockPoisoned`], or [`SockWrapError::Io`].
     pub fn send_frame(&self, payload: &[u8]) -> Result<()> {
-        let _wguard = self
+        let mut w_corrupted = self
             .inner
             .write_lock
             .lock()
             .map_err(|_| SockWrapError::LockPoisoned)?;
+        if *w_corrupted {
+            return Err(SockWrapError::StreamCorrupted);
+        }
         let mut stream = &self.inner.stream;
-        write_frame(&mut stream, payload, self.max_frame_size())
+        match write_frame_checked(&mut stream, payload, self.max_frame_size()) {
+            Ok(()) => Ok(()),
+            Err((err, corrupted)) => {
+                if corrupted {
+                    *w_corrupted = true;
+                }
+                Err(err)
+            }
+        }
     }
 
     /// Receive a single length-prefixed frame into a newly allocated `Vec<u8>`.
@@ -322,14 +351,24 @@ impl UnixStreamConn {
         // Validate and apply the temporary timeout BEFORE sending the request frame.
         self.inner.stream.set_read_timeout(Some(timeout))?;
 
-        let write_res = {
-            let _wguard = self
-                .inner
-                .write_lock
-                .lock()
-                .map_err(|_| SockWrapError::LockPoisoned)?;
-            let mut stream = &self.inner.stream;
-            write_frame(&mut stream, req, self.max_frame_size())
+        let write_res = match self.inner.write_lock.lock() {
+            Ok(mut w_corrupted) => {
+                if *w_corrupted {
+                    Err(SockWrapError::StreamCorrupted)
+                } else {
+                    let mut stream = &self.inner.stream;
+                    match write_frame_checked(&mut stream, req, self.max_frame_size()) {
+                        Ok(()) => Ok(()),
+                        Err((err, corrupted)) => {
+                            if corrupted {
+                                *w_corrupted = true;
+                            }
+                            Err(err)
+                        }
+                    }
+                }
+            }
+            Err(_) => Err(SockWrapError::LockPoisoned),
         };
         if let Err(e) = write_res {
             let _ = self.inner.stream.set_read_timeout(state.base_timeout);
