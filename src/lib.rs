@@ -24,8 +24,9 @@
 //!   `request_reply_postcard` across all socket types, plus [`codec`] helpers.
 //! - `rkyv` — enables `send_rkyv`, `recv_rkyv`, `reply_rkyv`, and `request_reply_rkyv`
 //!   across all socket types, plus validated zero-copy access helpers in [`codec`].
-//! - `tokio` — enables cancel-safe asynchronous framed TCP & Unix streams (`async_io`)
-//!   backed by `tokio` and `bytes::Bytes` / `BytesMut`, including lock-free `into_split()`.
+//! - `tokio` — enables cancel-safe asynchronous framed TCP & Unix streams and async UDP &
+//!   Unix datagrams (`async_io`) backed by `tokio` and `bytes::Bytes` / `BytesMut`, including
+//!   lock-free `into_split()`.
 //!
 //! ## Design Guarantees
 //! - **RAII cleanup:** bound Unix socket files are unlinked automatically when the last
@@ -115,8 +116,9 @@ pub use stream::unix::{UnixStreamConn, UnixStreamListener};
 #[cfg(feature = "tokio")]
 pub use async_io::{
     AsyncFrameReader, AsyncFrameWriter, AsyncTcpReadHalf, AsyncTcpStreamConn,
-    AsyncTcpStreamListener, AsyncTcpWriteHalf, AsyncUnixReadHalf, AsyncUnixStreamConn,
-    AsyncUnixStreamListener, AsyncUnixWriteHalf,
+    AsyncTcpStreamListener, AsyncTcpWriteHalf, AsyncUdpClient, AsyncUdpServer,
+    AsyncUnixClientBound, AsyncUnixClientUnbound, AsyncUnixReadHalf, AsyncUnixServer,
+    AsyncUnixStreamConn, AsyncUnixStreamListener, AsyncUnixWriteHalf,
 };
 
 #[cfg(test)]
@@ -1400,5 +1402,220 @@ mod tests {
 
         let sync_reply = sync_thread.join().unwrap();
         assert_eq!(sync_reply, b"async-to-sync");
+    }
+
+    #[cfg(feature = "tokio")]
+    #[tokio::test]
+    async fn test_async_udp_roundtrip_and_ipv6() {
+        // IPv4 roundtrip
+        let server = AsyncUdpServer::bind("127.0.0.1:0").await.unwrap();
+        let srv_addr = server.local_addr().unwrap();
+        let client = AsyncUdpClient::bind_ephemeral().await.unwrap();
+
+        let s = server.clone();
+        let t = tokio::spawn(async move {
+            let mut buf = [0u8; 64];
+            let (n, peer) = s.recv_from(&mut buf).await.unwrap();
+            s.reply(&buf[..n], peer).await.unwrap();
+        });
+
+        let mut reply = [0u8; 64];
+        let (n, from) = client
+            .request_reply(srv_addr, b"async-udp-v4", &mut reply, Duration::from_secs(1))
+            .await
+            .unwrap();
+        assert_eq!(from, srv_addr);
+        assert_eq!(&reply[..n], b"async-udp-v4");
+        t.await.unwrap();
+
+        // IPv6 loopback roundtrip (skip cleanly if host has no IPv6 loopback)
+        if let Ok(v6_srv) = AsyncUdpServer::bind("[::1]:0").await {
+            let v6_addr = v6_srv.local_addr().unwrap();
+            let v6_cli = AsyncUdpClient::bind_ephemeral_v6().await.unwrap();
+            let s6 = v6_srv.clone();
+            let t6 = tokio::spawn(async move {
+                let mut buf = [0u8; 64];
+                let (n, peer) = s6.recv_from(&mut buf).await.unwrap();
+                s6.reply(&buf[..n], peer).await.unwrap();
+            });
+            let (n, _) = v6_cli
+                .request_reply(v6_addr, b"async-udp-v6", &mut reply, Duration::from_secs(1))
+                .await
+                .unwrap();
+            assert_eq!(&reply[..n], b"async-udp-v6");
+            t6.await.unwrap();
+        }
+    }
+
+    #[cfg(feature = "tokio")]
+    #[tokio::test]
+    async fn test_async_udp_request_reply_ignores_stray_peer_and_drains_stale() {
+        let server = AsyncUdpServer::bind("127.0.0.1:0").await.unwrap();
+        let srv_addr = server.local_addr().unwrap();
+        let client = AsyncUdpClient::bind("127.0.0.1:0").await.unwrap();
+        let cli_addr = client.local_addr().unwrap();
+        let intruder = AsyncUdpClient::bind("127.0.0.1:0").await.unwrap();
+
+        // Stale packet queued before request_reply starts.
+        intruder.send_to(b"stale-udp", cli_addr).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(10)).await;
+
+        let s = server.clone();
+        let intr = intruder.clone();
+        let t = tokio::spawn(async move {
+            let mut buf = [0u8; 64];
+            let (_n, peer) = s.recv_from(&mut buf).await.unwrap();
+            intr.send_to(b"spoofed-udp", peer).await.unwrap();
+            tokio::time::sleep(Duration::from_millis(15)).await;
+            s.reply(b"real-async-udp", peer).await.unwrap();
+        });
+
+        let mut reply = [0u8; 64];
+        let (n, peer) = client
+            .request_reply(srv_addr, b"ping", &mut reply, Duration::from_secs(1))
+            .await
+            .unwrap();
+        assert_eq!(peer, srv_addr);
+        assert_eq!(&reply[..n], b"real-async-udp");
+        t.await.unwrap();
+    }
+
+    #[cfg(feature = "tokio")]
+    #[tokio::test]
+    async fn test_async_unix_dgram_roundtrip_active_guard_and_close() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let srv_path = unique_tmp_socket_path("async_uds_dg");
+        let server = AsyncUnixServer::bind(&srv_path).await.unwrap();
+        server.set_mode(0o600).await.unwrap();
+        let mode = fs::symlink_metadata(&srv_path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+
+        // Active socket cannot be hijacked.
+        let err = AsyncUnixServer::bind(&srv_path).await.unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::AddrInUse);
+
+        let client = AsyncUnixClientBound::bind_tmp("async_uds_dg_c")
+            .await
+            .unwrap();
+        let cli_path = client.path().to_path_buf();
+
+        let s = server.clone();
+        let t = tokio::spawn(async move {
+            let mut buf = [0u8; 64];
+            let (n, peer) = s.recv_from(&mut buf).await.unwrap();
+            assert!(s.reply(&buf[..n], &peer).await.unwrap());
+        });
+
+        let mut reply = [0u8; 64];
+        let (n, _) = client
+            .request_reply(&srv_path, b"async-uds-dg", &mut reply, Duration::from_secs(1))
+            .await
+            .unwrap();
+        assert_eq!(&reply[..n], b"async-uds-dg");
+        t.await.unwrap();
+
+        client.close().await.unwrap();
+        assert!(!cli_path.exists());
+        server.close().await.unwrap();
+        assert!(!srv_path.exists());
+    }
+
+    #[cfg(feature = "tokio")]
+    #[tokio::test]
+    async fn test_async_unix_dgram_unbound_client() {
+        let srv_path = unique_tmp_socket_path("async_uds_unb");
+        let server = AsyncUnixServer::bind(&srv_path).await.unwrap();
+        let client = AsyncUnixClientUnbound::new().unwrap();
+
+        client.send_to(b"fire-and-forget", &srv_path).await.unwrap();
+
+        let mut buf = [0u8; 32];
+        let (n, peer) = server.recv_from(&mut buf).await.unwrap();
+        assert_eq!(&buf[..n], b"fire-and-forget");
+        assert!(!server.reply(b"ignored", &peer).await.unwrap());
+        server.close().await.unwrap();
+    }
+
+    #[cfg(feature = "tokio")]
+    #[tokio::test]
+    async fn test_async_unix_dgram_request_reply_ignores_stray_peer_and_drains_stale() {
+        let srv_path = unique_tmp_socket_path("async_uds_peer");
+        let server = AsyncUnixServer::bind(&srv_path).await.unwrap();
+        let client = AsyncUnixClientBound::bind_tmp("async_uds_p_c")
+            .await
+            .unwrap();
+        let intruder = AsyncUnixClientBound::bind_tmp("async_uds_p_i")
+            .await
+            .unwrap();
+
+        intruder
+            .send_to(b"stale-uds", client.path())
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(10)).await;
+
+        let s = server.clone();
+        let intr = intruder.clone();
+        let cli_path = client.path().to_path_buf();
+        let t = tokio::spawn(async move {
+            let mut buf = [0u8; 64];
+            let (_n, peer) = s.recv_from(&mut buf).await.unwrap();
+            intr.send_to(b"spoofed-uds", &cli_path).await.unwrap();
+            tokio::time::sleep(Duration::from_millis(15)).await;
+            s.reply(b"real-async-uds", &peer).await.unwrap();
+        });
+
+        let mut reply = [0u8; 64];
+        let (n, _) = client
+            .request_reply(&srv_path, b"ping", &mut reply, Duration::from_secs(1))
+            .await
+            .unwrap();
+        assert_eq!(&reply[..n], b"real-async-uds");
+        t.await.unwrap();
+
+        intruder.close().await.unwrap();
+        client.close().await.unwrap();
+        server.close().await.unwrap();
+    }
+
+    #[cfg(feature = "tokio")]
+    #[tokio::test]
+    async fn test_async_datagram_zero_timeout_does_not_send() {
+        // UDP
+        let udp_srv = AsyncUdpServer::bind("127.0.0.1:0").await.unwrap();
+        let udp_addr = udp_srv.local_addr().unwrap();
+        let udp_cli = AsyncUdpClient::bind_ephemeral().await.unwrap();
+        let mut buf = [0u8; 32];
+        let err = udp_cli
+            .request_reply(udp_addr, b"no-send", &mut buf, Duration::ZERO)
+            .await
+            .unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(40), udp_srv.recv_from(&mut buf))
+                .await
+                .is_err()
+        );
+
+        // Unix Datagram
+        let uds_path = unique_tmp_socket_path("async_zero_to");
+        let uds_srv = AsyncUnixServer::bind(&uds_path).await.unwrap();
+        let uds_cli = AsyncUnixClientBound::bind_tmp("async_zero_c")
+            .await
+            .unwrap();
+        let err = uds_cli
+            .request_reply(&uds_path, b"no-send", &mut buf, Duration::ZERO)
+            .await
+            .unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(40), uds_srv.recv_from(&mut buf))
+                .await
+                .is_err()
+        );
+
+        uds_cli.close().await.unwrap();
+        uds_srv.close().await.unwrap();
     }
 }

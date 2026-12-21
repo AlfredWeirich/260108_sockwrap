@@ -74,14 +74,17 @@ async fn prepare_async_unix_stream_path(path: &Path) -> io::Result<()> {
     Ok(())
 }
 
-async fn async_socket_file_id(path: &Path) -> Option<(u64, u64)> {
+pub(crate) async fn async_socket_file_id(path: &Path) -> Option<(u64, u64)> {
     fs::symlink_metadata(path)
         .await
         .ok()
         .map(|meta| (meta.dev(), meta.ino()))
 }
 
-async fn async_unlink_if_same_inode(path: &Path, expected_id: Option<(u64, u64)>) -> io::Result<()> {
+pub(crate) async fn async_unlink_if_same_inode(
+    path: &Path,
+    expected_id: Option<(u64, u64)>,
+) -> io::Result<()> {
     if let Some((expected_dev, expected_ino)) = expected_id {
         match fs::symlink_metadata(path).await {
             Ok(meta) if meta.dev() == expected_dev && meta.ino() == expected_ino => {

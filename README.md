@@ -7,7 +7,7 @@ sockets on Unix-like operating systems (Linux, macOS, BSD).
 **length-prefixed framed stream** sockets (`UnixStream`, `TcpStream`), with opt-in binary
 serialization via `postcard` and `rkyv`.
 
-> **Note (Async / Tokio):** Opt-in cancel-safe **async framed TCP & Unix streams** (`AsyncTcpStreamListener`, `AsyncTcpStreamConn`, `AsyncUnixStreamListener`, `AsyncUnixStreamConn`, plus lock-free `into_split()`) are available via `--features tokio`. Async datagrams and async codec wrappers are planned for upcoming phases.
+> **Note (Async / Tokio):** Opt-in cancel-safe **async framed TCP & Unix streams** (`AsyncTcpStreamListener`, `AsyncTcpStreamConn`, `AsyncUnixStreamListener`, `AsyncUnixStreamConn`, plus lock-free `into_split()`) and **async UDP & Unix datagrams** (`AsyncUdpServer`, `AsyncUdpClient`, `AsyncUnixServer`, `AsyncUnixClientBound`, `AsyncUnixClientUnbound`) are available via `--features tokio`. Async codec helpers and optional `tracing` instrumentation are planned for Phase 3.
 
 ## Features
 
