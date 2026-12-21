@@ -27,18 +27,18 @@ Core crate (minimal dependencies, raw byte API):
 
 ```toml
 [dependencies]
-sockwrap = "0.2"
+sockwrap = "0.3"
 ```
 
-With optional codecs:
+With optional features (`postcard`, `rkyv`, `tokio`, `tracing`):
 
 ```toml
 [dependencies]
-sockwrap = { version = "0.2", features = ["postcard"] }
+sockwrap = { version = "0.3", features = ["postcard"] }
 # or
-sockwrap = { version = "0.2", features = ["rkyv"] }
-# or both
-sockwrap = { version = "0.2", features = ["postcard", "rkyv"] }
+sockwrap = { version = "0.3", features = ["rkyv"] }
+# or async Tokio + codecs + tracing
+sockwrap = { version = "0.3", features = ["tokio", "postcard", "rkyv", "tracing"] }
 ```
 
 ## Quick Examples

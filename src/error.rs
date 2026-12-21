@@ -10,6 +10,7 @@ use std::io;
 use thiserror::Error;
 
 /// Unified error type returned by framed stream and codec operations in `sockwrap`.
+#[non_exhaustive]
 #[derive(Debug, Error)]
 pub enum SockWrapError {
     /// An underlying operating-system I/O error.
